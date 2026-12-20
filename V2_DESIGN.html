@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Relay · Profile comparison study</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --fg:var(--foreground,light-dark(#202022,#e6e6e6));
+  --dim:color-mix(in srgb,var(--fg) 67%,var(--background,Canvas));
+  --line:var(--border,light-dark(#dfdfe2,#252526));
+  --shade:color-mix(in srgb,var(--fg) 5%,transparent);
+  --selected:color-mix(in srgb,var(--fg) 11%,transparent);
+  --tile:var(--card,light-dark(#f8f8f9,#0e0e0f));
+  --mono:var(--font-mono,ui-monospace,SFMono-Regular,Menlo,monospace);
+  --r:var(--radius,11px);--good:var(--success,light-dark(#147550,#62d9aa));
+  --bad:var(--destructive,light-dark(#bb4140,#ff9397));
+  --blue:var(--info,light-dark(#2967bb,#73b8ff));--gold:var(--warning,light-dark(#986115,#f3bd55));
+}
+*{box-sizing:border-box}
+body{margin:0;color:var(--fg);font:13px/1.45 var(--font-sans,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif);-webkit-font-smoothing:antialiased}
+button,textarea{font:inherit;color:inherit}
+button{display:inline-flex;gap:6px;justify-content:center;align-items:center;cursor:pointer;background:none;border:0;border-radius:6px;padding:5px 7px;text-align:left}
+button:hover{background:var(--shade)}
+button:disabled{opacity:.42;cursor:default}
+button:focus-visible,textarea:focus-visible{outline:2px solid var(--blue);outline-offset:1px}
+svg{display:block;width:15px;height:15px;flex-shrink:0}
+b,strong{font-weight:560}
+small,.small{font-size:11.5px;color:var(--dim)}
+p{margin:0}
+h1,h2,h3{margin:0;font-weight:580}
+h1{font-size:18px;letter-spacing:-.4px}
+h2{font-size:14px}
+h3{font-size:12px}
+code,.mono{font:11.5px/1.6 var(--mono);overflow-wrap:anywhere;white-space:pre-wrap}
+.flex,header,.bar{display:flex;align-items:center;gap:8px;min-width:0}
+.grow{flex:1}
+#study{display:grid;grid-template-columns:clamp(154px,23%,244px) minmax(0,1fr);max-width:1440px;margin:auto}
+aside{min-width:0;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:4px;padding-right:10px}
+.brand,header{height:45px}
+.brand{font-size:14px;letter-spacing:-.3px;padding-left:9px}
+.lights{display:flex;gap:5px;margin-right:5px}
+.lights i{display:block;height:8px;width:8px;background:var(--bad);border-radius:100%}
+.lights i:nth-child(2){background:var(--gold)}
+.lights i:last-child{background:var(--good)}
+.navtitle{margin:15px 8px 4px;display:flex;justify-content:space-between;color:var(--dim);font-size:11.5px;font-weight:500}
+nav{display:grid;gap:4px}
+nav button{width:100%;justify-content:flex-start;gap:8px;line-height:1.55;padding:8px;min-width:0}
+nav .chosen,.picked{background:var(--selected)}
+nav .chosen:hover,.picked:hover{background:var(--selected)}
+.label{display:block;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.letter{font-size:11px;width:20px;height:20px;display:grid;place-items:center;flex:none;font-weight:650;color:var(--hue);border-radius:6px;background:color-mix(in srgb,var(--hue) 14%,transparent)}
+.state{margin-left:auto;color:var(--dim);font-size:10px}
+.good{color:var(--good)}.bad{color:var(--bad)}.gold{color:var(--gold)}
+#list .file{display:grid;grid-template-columns:minmax(0,1fr) 22px;gap:0;align-items:center;border-radius:7px;padding:3px 4px 3px 0}
+#list .file>button{padding:5px 7px;display:block}
+#list .file small{font-size:10.7px;display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+input{accent-color:var(--fg);cursor:pointer}
+#reset{margin-top:auto;justify-content:flex-start;padding:12px 8px 7px;color:var(--dim);font-size:11.5px}
+main,.center,.work{min-width:0}
+header{padding-left:17px;font-size:12.5px}
+header .muted,header svg{color:var(--dim)}
+header .crumb{color:var(--dim);opacity:.5}
+header button{padding:5px}
+.work{display:grid;grid-template-columns:minmax(0,1fr) clamp(164px,26%,258px);gap:clamp(12px,2vw,28px);padding:11px 1px 5px 18px}
+.center{display:flex;flex-direction:column;gap:13px;min-height:398px}
+.head{align-items:flex-start;flex-wrap:wrap;justify-content:space-between}
+.head code{color:var(--dim);font-size:11px}
+.tabbar{display:flex;align-items:center;border-bottom:1px solid var(--line);gap:17px}
+.tabbar button{font-size:12px;padding:5px 0 8px;border-radius:0;color:var(--dim);border-bottom:1.5px solid transparent}
+.tabbar button[aria-pressed=true]{color:var(--fg);border-color:var(--fg)}
+.diff{margin-top:0;font:11.8px/1.7 var(--mono);overflow-wrap:anywhere}
+.diff div{display:grid;grid-template-columns:22px 15px 1fr;padding:3px 6px;white-space:pre-wrap}
+.diff span{user-select:none;opacity:.65;font-size:11px}
+.diff .good,.diff .bad{background:color-mix(in srgb,currentColor 9%,transparent)}
+@media(prefers-color-scheme:light){.good{color:#087553}.bad{color:#b72836}}
+#composer,.inspector{background:var(--tile);border:1px solid var(--line);border-radius:var(--r);padding:16px;min-width:0}
+.inspector{align-self:start;display:grid;gap:12px}
+.inspector .flex{gap:6px}
+.inspector p,.inspector small,.inspector button{font-size:11.5px}
+.inspector p{color:var(--dim);line-height:1.5;overflow-wrap:anywhere}
+.rule{border-top:1px solid var(--line);padding-top:12px}
+.reader{display:flex;width:100%;justify-content:flex-start;gap:8px;margin:2px 0;padding:4px 2px}
+.reader svg{width:17px;height:16px;fill:currentColor}
+.reader span{color:var(--fg)}
+.reader[aria-pressed=true] span{font-weight:600}
+.reader[aria-pressed=true]:after{content:"›";margin-left:auto;color:var(--dim)}
+#composer{padding:12px 13px 10px;margin-top:auto}
+textarea{background:none;border:0;resize:none;min-height:45px;width:100%;font-size:12.5px;padding:1px 0;display:block}
+textarea::placeholder{color:var(--dim)}
+textarea:focus{outline:none}
+#composer:focus-within{border-color:var(--dim)}
+.primary{background:var(--fg);color:var(--background,Canvas);font-weight:560;padding:7px 10px;border-radius:8px;font-size:12px}
+.primary:not(:disabled):hover{background:color-mix(in srgb,var(--fg) 85%,transparent)}
+.round{width:26px;height:26px;border-radius:50%;padding:0}
+.bottom{border-top:1px solid var(--line);font-size:11.5px;padding:12px 0 0;margin-top:12px;flex-wrap:wrap}
+.bottom .primary{margin-left:auto}
+.summary{display:grid;gap:12px}
+.reviewfile{padding:9px 0;border-bottom:1px solid var(--line)}
+.center{height:398px}
+#content{min-height:0;overflow:auto}
+#composer,.bottom{flex-shrink:0}
+#study.noPanel .work{grid-template-columns:1fr}
+.noPanel .inspector,[hidden]{display:none!important}
+#panelToggle[aria-pressed=true]{background:var(--shade)}
+footer{color:var(--dim);font-size:11px;display:flex;align-items:center;gap:6px;padding:14px 0 3px}
+@media(min-width:950px){
+  body{font-size:14px}.center{min-height:490px;padding:10px 12px}.work{padding-top:20px}.label,.diff,header,.inspector p,.inspector button,.inspector small,textarea{font-size:13px}
+  .inspector{gap:16px}h1{font-size:22px}aside{padding-right:14px}.brand,header{height:52px}
+}
+@media(max-width:680px){
+  .work{grid-template-columns:1fr}.inspector{grid-template-columns:1fr 1fr}.inspector .rule{padding-top:0;border:0}
+  .center{min-height:343px;height:auto}#content{max-height:340px}.inspector>div:last-child{grid-column:1/-1}
+}
+@media(max-width:530px){
+  #study{display:flex;flex-direction:column}aside{display:grid;grid-template-columns:auto 1fr;padding:0;border:0;gap:7px}
+  .brand,.navtitle,header .muted,header .crumb,header>svg{display:none}
+  #profiles{display:flex;grid-column:1/-1;gap:4px}
+  #profiles button{padding:5px;flex:1;gap:4px}
+  #list{grid-column:1/-1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-bottom:1px solid var(--line);padding-bottom:8px}
+  #list .file small{display:none}#list .file>button{padding:5px 2px 5px 4px}
+  .label{font-size:11px}#reset{position:absolute;right:0;bottom:0;padding:4px}
+  body{position:relative}main{width:100%}.work,header{padding-left:0}.work{padding-top:4px}
+  .center{min-height:292px;gap:9px}.bottom{margin-top:0}.inspector{padding:12px}footer{padding-right:65px}
+}
+</style>
+</head>
+<body>
+<div id="study">
+  <aside>
+    <div class="brand flex"><span class="lights" aria-hidden="true"><i></i><i></i><i></i></span><b>Relay</b></div>
+    <div class="navtitle">Profiles</div>
+    <nav id="profiles" aria-label="Profiles"></nav>
+    <div class="navtitle"><span>Files</span><span id="count"></span></div>
+    <nav id="list" aria-label="Sample files"></nav>
+    <button id="reset"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 11a9 9 0 1 1 2.4 7M3 4v7h7"/></svg>Reset</button>
+  </aside>
+  <main>
+    <header>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 6q0-2 2-2h5l3 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2Z"/></svg>
+      <span class="muted">Personal</span><span class="crumb">/</span><strong id="where"></strong>
+      <span class="grow"></span>
+      <button id="panelToggle" title="Toggle inspector" aria-label="Toggle inspector" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
+    </header>
+    <div class="work">
+      <section class="center">
+        <div id="content"></div>
+        <form id="composer">
+          <textarea rows="2" placeholder="Add a rule to Experimental…" aria-label="Add a rule to the draft"></textarea>
+          <div class="bar"><small id="composeLabel"></small><span class="grow"></span><button class="primary round" type="submit" title="Add to draft" aria-label="Add to draft" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button></div>
+        </form>
+        <div class="bottom bar" id="actions"></div>
+      </section>
+      <section id="inspector" class="inspector" aria-label="Details"></section>
+    </div>
+  </main>
+</div>
+<footer>Interactive study · Sample data only</footer>
+<script>
+const silhouettes = [
+  'M4 5H16V6H18V9H20V13H18V15H16V17H14V15H6V17H4V15H2V13H0V9H2V6H4ZM7 3H13V5H7Z',
+  'M6 3H14V4H16V6H18V8H20V13H18V15H15V17H12V15H8V17H5V15H2V13H0V8H2V6H4V4H6Z',
+  'M2 2H4V4H6V6H8V5H12V6H14V4H16V2H18V9H19V14H16V16H14V17H12V15H8V17H6V16H4V14H1V9H2Z',
+  'M9 2H11V5H16V7H18V9H20V13H18V14H16V16H13V17H11V15H9V17H7V16H4V14H2V13H0V9H2V7H4V5H9ZM8 1H12V3H8Z',
+]
+const names=['Claude Code','Codex','Antigravity','Copilot']
+const colors=['var(--gold)','var(--blue)','var(--chart-3,#ac8ce2)','var(--good)']
+const files=[
+  {name:'AGENTS.md',path:'~/.codex/AGENTS.md',readers:[1],heading:'# Verification',old:'Run tests before finishing.',next:'Run the smallest relevant test suite.\nReport the command and exit code.'},
+  {name:'CLAUDE.md',path:'~/.claude/CLAUDE.md',readers:[0],heading:'# Communication',old:'Summarize your work.',next:'Lead with the result.\nCall out unverified changes.'},
+  {name:'code-review',path:'~/.agents/skills/code-review/SKILL.md',readers:[1,2,3],heading:'# Review checklist',old:'Check the test suite.',next:'Check for missing tests and regressions.'}
+]
+const byId=id=>document.getElementById(id)
+const textBox=document.querySelector('textarea')
+const escapeText=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
+const worker=i=>'<svg viewBox="0 0 20 18" shape-rendering="crispEdges" aria-hidden="true"><path d="'+silhouettes[i]+'"/><path d="M4 8H16V13H4Z" fill="#17181a"/><path d="M6 9H8V12H6ZM12 9H14V12H12Z"/></svg>'
+let live,draft,notes,selected,index,activeView,review,undo,reader,source
+function reset(){
+  byId('study').classList.remove('noPanel')
+  byId('panelToggle').setAttribute('aria-pressed','true')
+  live=files.map(f=>f.old)
+  draft=files.map(f=>f.next)
+  notes=['','','']
+  selected=new Set([0])
+  index=0
+  activeView=review=source=false
+  undo=null
+  reader=1
+  render()
+}
+function choose(i){
+  index=i
+  reader=files[i].readers[0]
+  source=false
+  review=false
+  render()
+}
+function diff(i){
+  const showDiff=!activeView && (!source||review) && live[i]!==draft[i]
+  const line=(n,mark,value,cls='')=>'<div class="'+cls+'"><span>'+n+'</span><span>'+mark+'</span><code>'+escapeText(value)+'</code></div>'
+  let body=line(1,' ',files[i].heading)+line(2,' ','')
+  if(showDiff) body+=live[i].split('\n').map((s,k)=>line(k+3,'−',s,'bad')).join('')
+  body+=(activeView?live[i]:draft[i]).split('\n').map((s,k)=>line(k+3,showDiff?'+':' ',s,showDiff?'good':'')).join('')
+  return '<div class="diff">'+body+'</div>'
+}
+function render(){
+  byId('content').scrollTop=0
+  const f=files[index]
+  const dirty=i=>live[i]!==draft[i]
+  const count=files.filter((_,i)=>dirty(i)).length
+  const n=selected.size
+  const noun=n===1?'file':'files'
+  byId('where').textContent=review?'Promote to Daily':activeView?'Daily':'Experimental'
+  byId('profiles').innerHTML=['Daily','Experimental'].map((name,i)=>
+    '<button data-profile="'+i+'" aria-pressed="'+(activeView===(i===0))+'" class="'+(activeView===(i===0)?'chosen':'')+'">'+
+    '<span class="letter" style="--hue:var(--'+(i?'gold':'blue')+')">'+name[0]+'</span>'+
+    '<span class="label">'+name+'</span><span class="state '+(i?'':'good')+'">'+(i?'Draft':'Active')+'</span></button>').join('')
+  byId('count').textContent=count+' changed'
+  byId('list').innerHTML=files.map((item,i)=>
+    '<div class="file '+(index===i&&!review?'picked':'')+'"><button data-file="'+i+'"><span class="label">'+item.name+'</span>'+
+    '<small>'+(item.readers.length===1?names[item.readers[0]]:'Shared skill')+'</small></button>'+
+    (!activeView && dirty(i)?'<input type="checkbox" aria-label="Include '+item.name+'" data-check="'+i+'" '+(selected.has(i)?'checked ':'')+(review?'disabled':'')+'>':'')+'</div>').join('')
+  const shared=f.readers.length>1
+  const changes=dirty(index)&&!activeView
+  const title='<div class="head flex"><h1>'+f.name+'</h1>'+(changes?'<span class="mono"><span class="good">+'+draft[index].split('\n').length+'</span> <span class="bad">−'+live[index].split('\n').length+'</span></span>':'')+'</div>'
+  byId('content').innerHTML=review?'<div class="summary"><h1>Review '+n+' '+noun+'</h1><p>Experimental → Daily</p>'+
+    Array.from(selected,i=>'<div class="reviewfile"><code>'+files[i].path+'</code>'+diff(i)+'<small>Readers · '+files[i].readers.map(k=>names[k]).join(', ')+'</small></div>').join('')+'</div>':
+    title+'<code style="color:var(--dim)">'+f.path+'</code>'+
+    (activeView?'<div class="rule" style="margin-top:16px"><small>Active content</small></div>':
+    '<div class="tabbar" style="margin:12px 0"><button data-tab="diff" aria-pressed="'+!source+'">Changes</button><button data-tab="source" aria-pressed="'+source+'">Draft</button></div>')+diff(index)
+  byId('composer').hidden=activeView||review||shared
+  textBox.value=notes[index]
+  byId('composer').querySelector('button').disabled=!textBox.value.trim()
+  byId('composeLabel').textContent='Experimental  /  '+names[f.readers[0]]
+  const extra=Array.from(selected).some(i=>files[i].readers.length>1)
+  byId('inspector').innerHTML=review?
+    '<div><small>Destination</small><h2>Daily · Active</h2></div><div class="rule"><h3>Before saving</h3><p>Back up '+(n===1?'the selected file':'all '+n+' selected files')+' for undo.</p></div><div><h3>'+(extra?'Includes a shared skill':'Only selected files')+'</h3><p>'+(extra?'The skill has three possible readers.':'Other drafts stay in Experimental.')+'</p></div>':
+    '<div><small>On disk</small><div class="flex"><b>Daily</b><span class="good small">● Active</span></div></div>'+
+    '<div class="rule"><h3>Possible readers</h3>'+f.readers.map(i=>'<button class="reader" data-reader="'+i+'" aria-pressed="'+(reader===i)+'" style="color:'+colors[i]+'">'+worker(i)+'<span>'+names[i]+'</span></button>').join('')+'</div>'+
+    '<div class="rule"><small>'+names[reader]+' can discover</small><p class="mono">'+f.path.slice(0,f.path.lastIndexOf('/')+1)+'</p></div>'+
+    '<div><p>'+(shared?'One folder can reach three harnesses. Review the shared destination before promoting.':activeView?'Showing the active file. Open Experimental to try an edit.':'Draft changes stay in Experimental until you promote them.')+'</p></div>'
+  const actions=byId('actions')
+  if(review) actions.innerHTML='<button data-action="back">← Back</button><button class="primary" data-action="apply">Promote to Daily</button>'
+  else if(activeView) actions.innerHTML='<span class="good">'+(undo?'Daily updated':'Active profile')+'</span>'+(undo?'<button data-action="undo">Undo</button>':'')+'<button class="primary" data-profile="1">View draft →</button>'
+  else actions.innerHTML='<span class="small">'+(n===1?files[[...selected][0]].name:n)+' selected</span><button class="primary" data-action="review" '+(!n?'disabled':'')+'>Review '+n+' '+noun+' →</button>'
+}
+byId('study').addEventListener('click',e=>{
+  const b=e.target.closest('button')
+  if(!b) return
+  const d=b.dataset
+  if(b.id==='reset'){reset();return}
+  if(b.id==='panelToggle'){const hide=byId('study').classList.toggle('noPanel');b.setAttribute('aria-pressed',String(!hide));return}
+  if(d.file!=null){choose(+d.file);return}
+  if(d.profile!=null){activeView=d.profile==='0';review=source=false}
+  if(d.reader!=null)reader=+d.reader
+  if(d.tab)source=d.tab==='source'
+  if(d.action==='review'&&selected.size)review=true
+  if(d.action==='back')review=false
+  if(d.action==='apply'){
+    undo={live:live.slice(),items:new Set(selected)}
+    index=Array.from(selected)[0]
+    selected.forEach(i=>live[i]=draft[i])
+    selected.clear()
+    activeView=true
+    choose(index)
+    return
+  }
+  if(d.action==='undo'&&undo){live=undo.live;selected=undo.items;undo=null;activeView=false}
+  if(!b.form)render()
+})
+byId('list').addEventListener('change',e=>{
+  const i=+e.target.dataset.check
+  if(e.target.checked)selected.add(i)
+  else selected.delete(i)
+  choose(i)
+  byId('list').querySelector('[data-check="'+i+'"]')?.focus()
+})
+textBox.oninput=()=>{
+  notes[index]=textBox.value
+  byId('composer').querySelector('button').disabled=!textBox.value.trim()
+}
+byId('composer').onsubmit=e=>{
+  e.preventDefault()
+  if(!textBox.value.trim())return
+  draft[index]+='\n'+textBox.value.trim()
+  notes[index]=''
+  selected.add(index)
+  source=false
+  render()
+  byId('content').scrollTop=byId('content').scrollHeight
+}
+textBox.onkeydown=e=>{
+  if((e.metaKey||e.ctrlKey)&&e.key==='Enter'){e.preventDefault();byId('composer').requestSubmit()}
+}
+document.addEventListener('keydown',e=>{
+  if(e.target===textBox)return
+  if(e.key==='Escape' && review){review=false;render()}
+  if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)&&!activeView&&!review&&selected.size){
+    e.preventDefault();review=true;render()
+  }
+  if((e.key==='ArrowDown'||e.key==='ArrowUp')&&!review){
+    e.preventDefault()
+    choose((index+(e.key==='ArrowDown'?1:-1)+files.length)%files.length)
+    byId('list').querySelector('[data-file="'+index+'"]').focus()
+  }
+})
+reset()
+</script>
+</body>
+</html>

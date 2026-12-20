@@ -1,0 +1,40 @@
+{
+  "productName": "Relay",
+  "version": "0.2.0",
+  "identifier": "app.relay.harnesses",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Relay", "width": 1160, "height": 780,
+        "minWidth": 900, "minHeight": 610, "center": true,
+        "titleBarStyle": "Overlay", "hiddenTitle": true, "trafficLightPosition": { "x": 13, "y": 29 },
+        "backgroundColor": "#000000"
+      },
+      {
+        "label": "capture", "title": "New instruction",
+        "width": 680, "height": 520, "minWidth": 570, "minHeight": 430,
+        "visible": false, "alwaysOnTop": true, "center": true,
+        "titleBarStyle": "Overlay", "hiddenTitle": true, "trafficLightPosition": { "x": 13, "y": 29 },
+        "backgroundColor": "#000000"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'",
+      "capabilities": [
+        {"identifier":"desktop","windows":["main","capture"],"permissions":["core:window:allow-start-dragging","core:window:allow-hide","core:window:allow-is-visible","core:event:allow-listen","core:event:allow-unlisten"]}
+      ]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "macOS": {"signingIdentity": "-"},
+    "targets": ["app"],
+    "icon": ["icons/icon.icns", "icons/icon.png"]
+  }
+}
