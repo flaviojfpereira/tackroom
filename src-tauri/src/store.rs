@@ -23,9 +23,16 @@ pub struct Snapshot {
     /// Personal files that also apply inside the open project.
     pub personal: Vec<Personal>,
     pub home: PathBuf,
-    pub recent: Vec<String>,
+    pub recent: Vec<Project>,
     pub history: Vec<Revision>,
     pub shortcut: bool,
+}
+
+#[derive(Serialize)]
+pub struct Project {
+    pub path: String,
+    /// The folder was moved or deleted.
+    pub gone: bool,
 }
 
 #[derive(Serialize)]
@@ -219,11 +226,15 @@ impl Store {
         let scope = key.as_str();
         let recent = self
             .db
-            .prepare("SELECT path FROM projects ORDER BY rowid DESC LIMIT 8")
+            .prepare("SELECT path FROM projects ORDER BY rowid DESC")
             .map_err(error)?
-            .query_map([], |r| r.get(0))
+            .query_map([], |r| {
+                let path: String = r.get(0)?;
+                let gone = !Path::new(&path).is_dir();
+                Ok(Project { path, gone })
+            })
             .map_err(error)?
-            .collect::<Result<Vec<String>, _>>()
+            .collect::<Result<Vec<_>, _>>()
             .map_err(error)?;
         let tx = self.db.unchecked_transaction().map_err(error)?;
         for item in inventory

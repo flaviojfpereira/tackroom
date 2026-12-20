@@ -37,6 +37,8 @@ export type Snapshot = {
     generation: number
     storage: number
     profiles: Profile[]
+    personal: Profile[]
+    off: Off[]
     changes: Change[]
     recovery: string | null
     groups: Save[]
@@ -51,10 +53,11 @@ export type Snapshot = {
   }
   personal: Pick<Item, 'path' | 'name' | 'kind' | 'readers'>[]
   home: string
-  recent: string[]
+  recent: { path: string; gone: boolean }[]
   history: Revision[]
   shortcut: boolean
 }
+export type Off = { id: string; name: string; description: string; readers: Agent[] }
 export type Edit = { path: string; before: string | null; after: string | null; restore?: number }
 export type Profile = { id: number; name: string; revision: number; archived: boolean; parent: number | null }
 export type Change = Edit & {
@@ -67,6 +70,7 @@ export type Change = Edit & {
 }
 export type Request = {
   kind: string
+  scope?: string
   paths?: string[]
   source?: number
   profile?: number
@@ -86,6 +90,7 @@ export type Preview = {
   notes: string[]
 }
 export const plural = (n: number, s: string) => n + ' ' + s + (n === 1 ? '' : 's')
+export const skillName = (path: string) => basename(path.replace(/\/SKILL\.md$/, ''))
 export const basename = (path: string) => path.split(/[/\\]/).pop() || path
 export function short(path: string, data: Snapshot, scope: string) {
   if (scope && path.startsWith(scope + '/')) return './' + path.slice(scope.length + 1)
@@ -148,10 +153,12 @@ export function Readers({ list, slots }: { list: Agent[]; slots?: boolean }) {
 
 export function Menu({
   label,
+  title,
   className,
   children,
 }: {
   label: ReactNode
+  title?: string
   className?: string
   children: ReactNode
 }) {
@@ -186,7 +193,14 @@ export function Menu({
         }
       }}
     >
-      <button className={className} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button
+        className={className}
+        title={title}
+        aria-label={title}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
         {label}
       </button>
       {open && (

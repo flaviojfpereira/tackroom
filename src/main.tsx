@@ -23,7 +23,6 @@ import {
   RefreshCw,
   Search,
   SquarePen,
-  UserRound,
   X,
 } from 'lucide-react'
 import { Composer, Comparison, Difference, Modal } from './Editor'
@@ -37,11 +36,14 @@ import {
   plural,
   Readers,
   short,
+  skillName,
   when,
   Worker,
   type Agent,
+  type Change,
   type Item,
   type Preview,
+  type Profile,
   type Request,
   type Revision,
   type Snapshot,
@@ -63,6 +65,26 @@ const sources: Record<string, string> = {
   External: 'Changed in another app',
   Restored: 'Restored',
 }
+/** Differences to show one by one. A skill that comes or goes as a whole brings its links along. */
+function grouped(list: Change[]) {
+  const out = new Map<string, { name: string; whole: boolean; off: boolean; list: Change[] }>()
+  for (const c of list) {
+    const whole = !c.path.endsWith('.md') && (c.before === null || c.after === null)
+    const name = basename(c.path)
+    const key = whole ? name : c.path
+    const off = whole && c.resources.some((r) => r.endsWith('→ Absent'))
+    out.set(key, { name, whole, off, list: [...(out.get(key)?.list ?? []), c] })
+  }
+  return [...out.values()].sort((a, b) => Number(a.whole) - Number(b.whole))
+}
+/** A name nobody uses yet, also not in the archive. */
+function unused(name: string, list: Profile[]) {
+  let n = 1
+  const next = () => (n === 1 ? name : name + ' ' + n)
+  while (list.some((p) => p.name === next())) n++
+  return next()
+}
+const some = (paths: string[]) => (paths.length === 1 ? skillName(paths[0]) : plural(paths.length, 'skill'))
 type Toast = { text: string; readers?: Agent[]; undo?: number }
 
 function App() {
@@ -187,8 +209,12 @@ function App() {
   const capture = () => invoke('show_capture').catch((e) => setError(String(e)))
   async function project() {
     try {
-      const dir = await invoke<string | null>('choose_project')
-      if (dir) reset(dir)
+      const dirs = await invoke<string[]>('choose_projects')
+      if (dirs.length === 1) reset(dirs[0])
+      else if (dirs.length) {
+        await refresh()
+        setToast({ text: 'Added ' + plural(dirs.length, 'project') })
+      }
     } catch (e) {
       setError(String(e))
     }
@@ -213,87 +239,79 @@ function App() {
     localStorage.removeItem(draftKey + 'base')
     redraw(updated + 1)
   }
-  async function preview(req: Request, key = '') {
+  const ask = (req: Request) =>
+    invoke<Preview>('preview', {
+      req: { profile: w!.selected, scope, ...req, generation: w!.generation },
+    })
+  async function attempt(step: () => Promise<void>) {
     if (busy || !w) return
     setBusy(true)
     setError('')
     try {
-      const result = await invoke<Preview>('preview', {
-        req: { profile: w.selected, ...req, scope, generation: w.generation },
-      })
-      setReview({ req, result, key, generation: w.generation })
-      setName(req.name ?? '')
+      await step()
     } catch (e) {
       setError(String(e))
+      await refresh()
     } finally {
       setBusy(false)
     }
   }
-  async function confirm() {
-    if (!review || busy || !w) return
-    setBusy(true)
-    setError('')
-    const { req, result, key } = review
-    try {
-      const undo = await invoke<number>('confirm', { token: result.token })
-      if (key === 'compose') {
-        localStorage.removeItem(JSON.stringify(['compose', scope, w.selected, compact]))
-        setReload(reload + 1)
-      }
-      if (key === 'file') discard()
-      setReview(undefined)
-      setForm(undefined)
-      setSelected([])
-      setRevs([])
-      setStyle('')
-      if (req.kind === 'switch' || req.kind === 'undo') {
-        reset(scope, req.kind === 'undo' && w.draft ? w.selected : 0)
-        await refresh()
-      } else if (req.kind === 'duplicate') {
-        const latest = await invoke<Snapshot>('snapshot', { scope, profile: 0 })
-        reset(scope, latest.workspace.profiles.at(-1)!.id)
-      } else await refresh()
-      setToast({
-        text:
-          req.kind === 'duplicate'
-            ? 'Saved ' + req.name
+  const preview = (req: Request, key = '') =>
+    attempt(async () => {
+      setReview({ req, result: await ask(req), key, generation: w!.generation })
+      setName(req.name ?? '')
+    })
+  /** Saves without a review: for steps that stay inside Tackroom, or take back the last save. */
+  const direct = (req: Request) =>
+    attempt(async () => {
+      setToast(undefined)
+      const result = await ask(req)
+      if (result.blocked || result.notes.some((n) => n.startsWith('Left out')))
+        setReview({ req, result, key: 'direct', generation: w!.generation })
+      else await save(req, result, 'direct')
+    })
+  const confirm = () => attempt(async () => review && save(review.req, review.result, review.key))
+  async function save(req: Request, result: Preview, key: string) {
+    const undo = await invoke<number>('confirm', { token: result.token })
+    if (key === 'compose') {
+      localStorage.removeItem(JSON.stringify(['compose', scope, w!.selected, compact]))
+      setReload(reload + 1)
+    }
+    if (key === 'file') discard()
+    const place = req.scope ?? scope
+    const target = w!.personal.concat(w!.profiles).find((p) => p.id === (req.profile ?? w!.selected))
+    setReview(undefined)
+    setForm(undefined)
+    setSelected([])
+    setRevs([])
+    setStyle('')
+    if (req.kind === 'switch' || (req.kind === 'undo' && key !== 'direct')) {
+      reset(scope, req.kind === 'undo' && w!.draft ? w!.selected : 0)
+      await refresh()
+    } else if (req.kind === 'duplicate') {
+      const latest = await invoke<Snapshot>('snapshot', { scope: place, profile: 0 })
+      reset(place, latest.workspace.profiles.at(-1)!.id)
+    } else await refresh()
+    const skills = req.kind.startsWith('skill ') && req.paths!
+    setToast({
+      text: skills
+        ? (req.kind === 'skill off' ? 'Turned off ' : 'Turned on ') + some(skills)
+        : req.kind === 'duplicate'
+          ? 'Created ' + req.name
+          : req.kind === 'switch'
+            ? 'Your tools now use ' + target?.name
             : req.kind === 'undo'
               ? 'Undone'
               : result.draft
                 ? 'Saved in ' + person?.name
                 : 'Saved',
-        readers:
-          result.draft || req.kind === 'duplicate'
-            ? []
-            : agents.filter((a) => result.changes.some((c) => c.readers.includes(a))),
-        undo: req.kind === 'undo' ? 0 : undo,
-      })
-      if (compact) setTimeout(close, 900)
-    } catch (e) {
-      setError(String(e))
-      await refresh()
-    } finally {
-      setBusy(false)
-    }
-  }
-  /** Takes back what was just saved. The backend refuses when a file changed since. */
-  async function takeBack(id: number) {
-    if (busy || !w) return
-    setBusy(true)
-    setToast(undefined)
-    try {
-      const { token } = await invoke<Preview>('preview', {
-        req: { kind: 'undo', id, profile: w.selected, scope, generation: w.generation },
-      })
-      await invoke('confirm', { token })
-      await refresh()
-      setToast({ text: 'Undone' })
-    } catch (e) {
-      setError(String(e))
-      await refresh()
-    } finally {
-      setBusy(false)
-    }
+      readers:
+        result.draft || req.kind === 'duplicate'
+          ? []
+          : agents.filter((a) => result.changes.some((c) => c.readers.includes(a))),
+      undo: req.kind === 'undo' || place !== scope ? 0 : undo,
+    })
+    if (compact) setTimeout(close, 900)
   }
   async function manage(req: Request) {
     try {
@@ -369,7 +387,6 @@ function App() {
     return draft !== null && draft !== (JSON.parse(localStorage.getItem(key + 'base') ?? 'null') ?? '')
   }
   const display = (p: string) => short(p, data, scope)
-  // Profiles stay out of sight until there is something to choose between.
   const many = w.profiles.length > (scope ? 0 : 1)
   const live = scope ? 'the project' : w.active_name
   const q = query.toLowerCase().trim()
@@ -401,6 +418,15 @@ function App() {
   const inUse = (p: string, v: Item) =>
     v.kind === 'style' &&
     [v.name, basename(p).replace(/\.md$/, '')].includes(data.inventory.active_style ?? '')
+  /** In the profile in use this moves real folders, so it goes through the review. */
+  const flip = (kind: 'skill on' | 'skill off', paths: string[]) =>
+    void (w.draft ? direct : preview)({ kind, paths })
+  const offs = w.off.filter(
+    (o) =>
+      (!agent || o.readers.includes(agent)) &&
+      (q ? (o.name + ' ' + o.description).toLowerCase().includes(q) : page === 'skill'),
+  )
+  const use = (id: number) => void preview({ kind: 'switch', profile: id, scope: '' })
   const reveal = (path: string) => invoke('reveal', { path }).catch((e) => setError(String(e)))
   const clip = (value: string, done: string) =>
     navigator.clipboard
@@ -442,6 +468,7 @@ function App() {
       setError(String(e))
     }
   }
+  const differences = grouped(w.changes)
   const err = error && (
     <div role="alert" className="error bar">
       <span>{error}</span>
@@ -640,11 +667,6 @@ function App() {
         <h1>{prefix}</h1>
         <small>compared with {live}</small>
         <i />
-        {!scope && (
-          <button className="primary" onClick={() => preview({ kind: 'switch' })}>
-            Switch to this…
-          </button>
-        )}
       </div>
       {w.changes.length ? (
         <div className="bar wrap">
@@ -670,15 +692,26 @@ function App() {
       ) : (
         <p>No differences. Edit a file here and it shows up.</p>
       )}
-      {w.changes.map((c) => (
-        <div key={c.path}>
-          <label>
-            <input type="checkbox" checked={selected.includes(c.path)} onChange={() => add(c.path)} />
-            {basename(c.path)}
-          </label>
-          <Difference change={c} display={display} />
-        </div>
-      ))}
+      {differences.map(({ name, whole, off, list }) => {
+        const paths = list.map((c) => c.path)
+        const picked = paths.every((p) => selected.includes(p))
+        return (
+          <div key={paths[0]}>
+            <label>
+              <input
+                type="checkbox"
+                checked={picked}
+                onChange={() =>
+                  setSelected([...selected.filter((p) => !paths.includes(p)), ...(picked ? [] : paths)])
+                }
+              />
+              {name}
+              {whole && <small>{off ? 'Turned off in ' + prefix : 'Only in ' + prefix}</small>}
+            </label>
+            {!whole && <Difference change={list[0]} display={display} />}
+          </div>
+        )
+      })}
     </>
   )
 
@@ -704,6 +737,11 @@ function App() {
             <button className="quiet" onClick={() => setSelected([])}>
               Clear
             </button>
+            {!scope && (
+              <button className="secondary" onClick={() => flip('skill off', selected)}>
+                Turn off {selected.length}
+              </button>
+            )}
             {copyMenu(selected, 'Copy ' + selected.length + ' to…', 'primary')}
           </>
         )}
@@ -825,10 +863,23 @@ function App() {
                 <Readers list={v.readers} slots />
                 <time>{v.modified ? when(v.modified) : ''}</time>
               </button>
+              {v.kind === 'skill' && !scope && (
+                <button
+                  role="switch"
+                  aria-checked
+                  aria-label={v.name}
+                  title="Turn off"
+                  disabled={busy}
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    flip('skill off', [p])
+                  }}
+                />
+              )}
             </div>
           )
         })}
-        {!shown.length && (
+        {!shown.length && !offs.length && (
           <p>
             {q
               ? 'Nothing found for “' + query.trim() + '”.'
@@ -840,6 +891,33 @@ function App() {
           </p>
         )}
       </div>
+      {offs.length > 0 && (
+        <section className="block">
+          <h3>Turned off</h3>
+          <div className="rows">
+            {offs.map((o) => (
+              <div className="row bar off" key={o.id}>
+                <icons.skill />
+                <span className="bar grow">
+                  <b className="cut">{o.name}</b>
+                  <small className="cut">{o.description}</small>
+                  <i />
+                  <Readers list={o.readers} slots />
+                  <time />
+                </span>
+                <button
+                  role="switch"
+                  aria-checked={false}
+                  aria-label={o.name}
+                  title="Turn on"
+                  disabled={busy}
+                  onClick={() => flip('skill on', [o.id])}
+                />
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </>
   )
   const inspector = (
@@ -913,30 +991,96 @@ function App() {
       )}
     </aside>
   )
-  const duplicate = () => {
+  const newProfile = (from = w.active) => {
     setError('')
-    setForm({ kind: 'duplicate', name: scope ? 'Checkpoint' : 'Experimental', paths: [] })
+    setForm({
+      kind: 'duplicate',
+      scope: '',
+      profile: from,
+      paths: [],
+      name: unused('Experimental', w.personal),
+    })
   }
-  const profileRows = w.profiles
-    .filter((p) => !p.archived)
-    .map((p) => (
-      <div className={'bar navrow ' + (w.selected === p.id ? 'on' : '')} key={p.id} data-profile={p.id}>
-        <button className="grow" onClick={() => reset(scope, p.id)}>
-          <span className="letter">{p.name[0]}</span>
-          <span className="cut">{p.name}</span>
-          <i />
-          <small className={p.id === w.active ? 'live' : ''}>
-            {p.id === w.active ? 'In use' : scope ? 'Saved' : 'Draft'}
-          </small>
-        </button>
-        <button
-          aria-label={'Rename or archive ' + p.name}
-          onClick={() => setForm({ kind: 'rename', name: p.name, profile: p.id })}
-        >
-          <Ellipsis />
-        </button>
-      </div>
-    ))
+  const newSnapshot = () => {
+    setError('')
+    setForm({
+      kind: 'duplicate',
+      scope,
+      profile: 0,
+      paths: skills.filter(([p, v]) => v.path === p && !v.aliases.length).map(([p]) => p),
+      name: unused('Checkpoint', w.profiles),
+    })
+  }
+  const projects = [...data.recent].sort(
+    (a, b) => basename(a.path).localeCompare(basename(b.path)) || a.path.localeCompare(b.path),
+  )
+  /** The folder above, when two projects share a name. */
+  const above = (path: string) =>
+    projects.some((p) => p.path !== path && basename(p.path) === basename(path))
+      ? basename(path.slice(0, -basename(path).length - 1))
+      : ''
+  const setups = (list: Profile[], place: string) =>
+    list
+      .filter((p) => !p.archived)
+      .map((p) => {
+        const here = place === scope && w.selected === p.id
+        const live = !place && p.id === w.active
+        return (
+          <div
+            className={'bar navrow' + (place ? ' under' : '')}
+            key={p.id}
+            data-profile={place === scope ? p.id : undefined}
+          >
+            <button
+              className="grow"
+              aria-current={here ? 'location' : undefined}
+              onClick={() => reset(place, live ? 0 : p.id)}
+            >
+              {place ? <History /> : <span className="letter">{p.name[0]}</span>}
+              <span className="cut">{p.name}</span>
+              <i />
+              {live && <small className="live">In use</small>}
+            </button>
+            <Menu title={'Options for ' + p.name} label={<Ellipsis />}>
+              {!place && !live && <button onClick={() => use(p.id)}>Use this profile…</button>}
+              <button onClick={() => setForm({ kind: 'rename', name: p.name, profile: p.id, scope: place })}>
+                Rename…
+              </button>
+              {!place && <button onClick={() => newProfile(p.id)}>Duplicate…</button>}
+              {!live && (
+                <button onClick={() => manage({ kind: 'archive', profile: p.id, scope: place })}>
+                  Archive
+                </button>
+              )}
+            </Menu>
+          </div>
+        )
+      })
+  const archive = (list: Profile[], place: string) =>
+    list.some((p) => p.archived) && (
+      <details>
+        <summary>Archived</summary>
+        {list
+          .filter((p) => p.archived)
+          .map((p) => (
+            <div className="bar navrow" key={p.id}>
+              <span className="grow cut">{p.name}</span>
+              <Menu title={'Options for ' + p.name} label={<Ellipsis />}>
+                <button onClick={() => manage({ kind: 'restore profile', profile: p.id, scope: place })}>
+                  Bring back
+                </button>
+                <button
+                  onClick={() =>
+                    setForm({ kind: 'delete profile', name: p.name, profile: p.id, scope: place })
+                  }
+                >
+                  Delete…
+                </button>
+              </Menu>
+            </div>
+          ))}
+      </details>
+    )
   const navigation = (
     <>
       <button title="Show or hide the sidebar" onClick={() => setLeft(!left)}>
@@ -1006,87 +1150,55 @@ function App() {
           )
         })}
       </nav>
-      <div className="bar sectiontitle">Places</div>
-      <button aria-current={!scope ? 'location' : undefined} onClick={() => reset()}>
-        <UserRound />
-        Personal
-      </button>
-      {data.recent.map((p) => (
-        <div className="bar navrow" key={p}>
-          <button
-            className="grow"
-            title={p}
-            aria-current={p === scope ? 'location' : undefined}
-            onClick={() => reset(p)}
-          >
-            <FolderOpen />
-            <span className="cut">{basename(p)}</span>
-          </button>
-          <button
-            className="remove"
-            title="Remove from this list. Its files stay."
-            aria-label={'Remove ' + basename(p) + ' from the list'}
-            onClick={() => manage({ kind: 'forget', paths: [p] })}
-          >
-            <X />
-          </button>
+      <section aria-label="Personal">
+        <div className="bar sectiontitle">
+          Personal <i />
+          <small>In every project</small>
         </div>
-      ))}
-      <button className="quiet" onClick={project}>
-        <Plus />
-        Open project…
-      </button>
-      {many && (
-        <>
-          <div className="bar sectiontitle">
-            {scope ? 'Snapshots' : 'Profiles'}
-            <i />
-            <button
-              title={scope ? 'Save a snapshot…' : 'New profile…'}
-              aria-label={scope ? 'Save a snapshot' : 'New profile'}
-              onClick={duplicate}
-            >
-              <Plus />
-            </button>
-          </div>
-          {scope && (
-            <button aria-pressed={!w.draft} onClick={() => reset(scope)}>
-              Project files
-            </button>
-          )}
-          {profileRows}
-          {w.draft && (
-            <button
-              onClick={() => go({ file: '', query: '', page: 'compare', agent: null })}
-              aria-pressed={page === 'compare'}
-            >
-              <GitCompareArrows />
-              Differences
-              <i />
-              <small>{w.changes.length}</small>
-            </button>
-          )}
-          {w.profiles.some((p) => p.archived) && (
-            <details>
-              <summary>Archived</summary>
-              {w.profiles
-                .filter((p) => p.archived)
-                .map((p) => (
-                  <button key={p.id} onClick={() => manage({ kind: 'restore profile', profile: p.id })}>
-                    Bring back {p.name}
-                  </button>
-                ))}
-            </details>
-          )}
-        </>
-      )}
-      <i />
-      {!many && (
-        <button className="quiet" onClick={duplicate}>
-          <GitCompareArrows />
-          {scope ? 'Save a snapshot…' : 'New profile…'}
+        {setups(w.personal, '')}
+        {archive(w.personal, '')}
+        <button className="quiet" onClick={() => newProfile()}>
+          <Plus />
+          New profile…
         </button>
-      )}
+      </section>
+      <section aria-label="Projects">
+        <div className="bar sectiontitle">
+          Projects <i />
+          <small>Only in that folder</small>
+        </div>
+        {projects.map(({ path, gone }) => (
+          <div key={path}>
+            <div className="bar navrow">
+              <button
+                className="grow"
+                title={gone ? 'Moved or deleted · ' + path : path}
+                disabled={gone}
+                aria-current={path === scope && !w.draft ? 'location' : undefined}
+                onClick={() => reset(path)}
+              >
+                <FolderOpen />
+                <span className="cut">{basename(path)}</span>
+                <small className="cut">{gone ? 'Folder is gone' : above(path)}</small>
+              </button>
+              <Menu title={'Options for ' + basename(path)} label={<Ellipsis />}>
+                {!gone && <button onClick={() => reveal(path)}>Show in Finder</button>}
+                {path === scope && !w.draft && <button onClick={newSnapshot}>Save a snapshot…</button>}
+                <button title="Its files stay" onClick={() => manage({ kind: 'forget', paths: [path] })}>
+                  Remove from this list
+                </button>
+              </Menu>
+            </div>
+            {path === scope && setups(w.profiles, scope)}
+            {path === scope && archive(w.profiles, scope)}
+          </div>
+        ))}
+        <button className="quiet" onClick={project}>
+          <Plus />
+          Add projects…
+        </button>
+      </section>
+      <i />
       <button className="quiet" onClick={capture}>
         <SquarePen />
         Quick rule
@@ -1095,7 +1207,41 @@ function App() {
       </button>
     </aside>
   )
+  function submit() {
+    if (!form || busy || (form.kind !== 'clear history' && !form.name?.trim())) return
+    if (['rename', 'clear history', 'delete profile'].includes(form.kind)) void manage(form)
+    else if (form.kind === 'style') {
+      const title = form.name!.trim(),
+        slug = title
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '')
+      if (!slug || !style.trim()) {
+        setError('Enter a style name and its text.')
+        return
+      }
+      void preview({
+        kind: 'edit',
+        edits: [
+          {
+            path: styles + '/' + slug + '.md',
+            before: null,
+            after:
+              '---\nname: ' +
+              JSON.stringify(title) +
+              '\nkeep-coding-instructions: ' +
+              keep +
+              '\n---\n\n' +
+              style.trim() +
+              '\n',
+          },
+        ],
+      })
+    } else void direct(form)
+  }
   const result = review?.result
+  const whole = review?.req.kind === 'switch' ? grouped(result!.changes).filter((d) => d.whole) : []
+  const texts = (result?.changes ?? []).filter((c) => !whole.some((d) => d.list.includes(c)))
   const again = (part: Partial<Request>) => preview({ ...review!.req, ...part }, review!.key)
   const modal =
     review && result ? (
@@ -1105,12 +1251,14 @@ function App() {
           review.req.kind === 'duplicate'
             ? 'What will be saved'
             : review.req.kind === 'switch'
-              ? 'Switch to ' + prefix
-              : review.req.kind === 'copy'
-                ? 'Copy to ' + review.req.agent
-                : review.req.kind === 'undo'
-                  ? 'Undo this change'
-                  : 'Review changes'
+              ? 'Use ' + w.personal.find((p) => p.id === review.req.profile)?.name
+              : review.req.kind.startsWith('skill ')
+                ? (review.req.kind === 'skill off' ? 'Turn off ' : 'Turn on ') + some(review.req.paths!)
+                : review.req.kind === 'copy'
+                  ? 'Copy to ' + review.req.agent
+                  : review.req.kind === 'undo'
+                    ? 'Undo this change'
+                    : 'Review changes'
         }
         close={() => {
           setReview(undefined)
@@ -1129,10 +1277,20 @@ function App() {
               : result.draft
                 ? 'Only changes ' +
                   w.profiles.find((p) => p.id === result.draft)?.name +
-                  '. Your tools see it after you switch to it.'
-                : 'Changes ' +
-                  plural(result.changes.length, review.req.kind === 'copy' ? 'folder' : 'file') +
-                  '. You can undo it. New sessions pick it up.'}
+                  '. Your tools see it once you use that profile.'
+                : review.req.kind === 'skill off'
+                  ? 'Takes it away from ' +
+                    agents.filter((a) => result.changes.some((c) => c.readers.includes(a))).join(', ') +
+                    '. Tackroom keeps a full copy, and you can turn it back on here.'
+                  : review.req.kind === 'skill on'
+                    ? 'Puts it back exactly as it was.'
+                    : !result.changes.length && review.req.kind === 'switch'
+                      ? 'Both have the same files, so nothing changes on disk.'
+                      : (texts.length
+                          ? 'Changes ' +
+                            plural(texts.length, review.req.kind === 'copy' ? 'folder' : 'file') +
+                            '. '
+                          : '') + 'You can undo it. New sessions pick it up.'}
           </p>
           {w.generation !== review.generation && (
             <p className="note warn">Something else was saved in the meantime. Go back and review again.</p>
@@ -1197,7 +1355,7 @@ function App() {
                       .map((p) => (
                         <option value={p.id} key={p.id}>
                           {p.name}
-                          {p.id === w.active ? ' · in use' : ' · draft'}
+                          {p.id === w.active && ' · in use'}
                         </option>
                       ))}
                   </select>
@@ -1205,10 +1363,22 @@ function App() {
               )}
             </details>
           )}
-          {result.changes.map((c) =>
-            review.req.kind === 'duplicate' ? (
+          {[true, false].map((off) => {
+            const names = whole.filter((d) => d.off === off).map((d) => d.name)
+            return (
+              names.length > 0 && (
+                <p key={String(off)}>
+                  {off ? 'Turns off ' : 'Turns on '}
+                  <b>{names.join(', ')}</b>
+                </p>
+              )
+            )
+          })}
+          {texts.map((c) =>
+            review.req.kind === 'duplicate' || review.req.kind.startsWith('skill ') ? (
               <code key={c.path}>
-                {display(c.path)} · {c.bytes ? size(c.bytes) : 'no file yet'}
+                {display(c.path)}
+                {review.req.kind === 'duplicate' && ' · ' + (c.bytes ? size(c.bytes) : 'no file yet')}
               </code>
             ) : (
               <Difference key={c.path} change={c} display={display} />
@@ -1255,12 +1425,16 @@ function App() {
               : review.req.kind === 'duplicate'
                 ? 'Save ' + review.req.name
                 : review.req.kind === 'switch'
-                  ? 'Switch'
-                  : review.req.kind === 'undo'
-                    ? 'Undo'
-                    : result.draft
-                      ? 'Save draft'
-                      : 'Apply changes'}{' '}
+                  ? 'Use it'
+                  : review.req.kind.startsWith('skill ')
+                    ? review.req.kind === 'skill off'
+                      ? 'Turn off'
+                      : 'Turn on'
+                    : review.req.kind === 'undo'
+                      ? 'Undo'
+                      : result.draft
+                        ? 'Save in ' + w.profiles.find((p) => p.id === result.draft)?.name
+                        : 'Apply changes'}{' '}
             <kbd>⌘↩</kbd>
           </button>
         </footer>
@@ -1270,8 +1444,9 @@ function App() {
         title={
           (
             {
-              duplicate: scope ? 'Save a snapshot' : 'New profile',
-              rename: 'Rename or archive',
+              duplicate: form.scope ? 'Save a snapshot' : 'New profile',
+              rename: 'Rename',
+              'delete profile': 'Delete ' + form.name + '?',
               style: 'New output style',
               'clear history': 'Clear history?',
             } as Record<string, string>
@@ -1288,6 +1463,11 @@ function App() {
               Deletes every saved version and every Undo, for Personal and all projects, and frees{' '}
               {size(w.storage)}. Your files stay as they are. You can't take this back.
             </p>
+          ) : form.kind === 'delete profile' ? (
+            <p>
+              Deletes its rules, its copies of skills and its history. The files your tools use now stay as
+              they are. You can't take this back.
+            </p>
           ) : (
             <input
               type="text"
@@ -1295,6 +1475,10 @@ function App() {
               placeholder={form.kind === 'style' ? 'Style name' : 'Name'}
               value={form.name ?? ''}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter' || e.metaKey || e.ctrlKey || e.nativeEvent.isComposing) return
+                if (form.kind !== 'style') submit()
+              }}
             />
           )}
           {form.kind === 'style' && (
@@ -1314,14 +1498,15 @@ function App() {
           {form.kind === 'duplicate' && (
             <>
               <p>
-                {scope
-                  ? 'Saves how the project files are now, so you can compare or go back later.'
-                  : 'A second set of rules to try things in. Your tools keep using ' +
+                {form.scope
+                  ? 'Saves how the project files are now, so you can compare or go back later. Pick the skills to keep with it.'
+                  : 'Starts as a copy of ' +
+                    w.personal.find((p) => p.id === form.profile)?.name +
+                    '. Change its rules and turn skills off. Your tools keep using ' +
                     w.active_name +
-                    ' until you switch.'}{' '}
-                Instructions, rules and output styles are always in it. Pick the skills to add.
+                    ' until you say so. It stays on this Mac, not encrypted.'}
               </p>
-              {skills.map(([p, v]) => {
+              {(form.scope ? skills : []).map(([p, v]) => {
                 const shared = v.path !== p || v.aliases.length > 0
                 return (
                   <label key={p} title={p}>
@@ -1340,46 +1525,20 @@ function App() {
         </div>
         {err}
         <footer>
-          {form.kind === 'rename' && form.profile !== w.active && (
-            <button onClick={() => manage({ ...form, kind: 'archive' })}>Archive</button>
-          )}
           <i />
           <button
             className="primary"
             disabled={busy || (form.kind !== 'clear history' && !form.name?.trim())}
-            onClick={() => {
-              if (form.kind === 'rename' || form.kind === 'clear history') void manage(form)
-              else if (form.kind === 'style') {
-                const title = form.name!.trim(),
-                  slug = title
-                    .toLowerCase()
-                    .replace(/[^a-z0-9]+/g, '-')
-                    .replace(/^-|-$/g, '')
-                if (!slug || !style.trim()) {
-                  setError('Enter a style name and its text.')
-                  return
-                }
-                void preview({
-                  kind: 'edit',
-                  edits: [
-                    {
-                      path: styles + '/' + slug + '.md',
-                      before: null,
-                      after:
-                        '---\nname: ' +
-                        JSON.stringify(title) +
-                        '\nkeep-coding-instructions: ' +
-                        keep +
-                        '\n---\n\n' +
-                        style.trim() +
-                        '\n',
-                    },
-                  ],
-                })
-              } else void preview(form)
-            }}
+            onClick={submit}
           >
-            {form.kind === 'rename' ? 'Rename' : form.kind === 'clear history' ? 'Clear history' : 'Review'}
+            {(
+              {
+                rename: 'Rename',
+                'clear history': 'Clear history',
+                'delete profile': 'Delete',
+                duplicate: form.scope ? 'Save' : 'Create',
+              } as Record<string, string>
+            )[form.kind] ?? 'Review'}
           </button>
         </footer>
       </Modal>
@@ -1403,7 +1562,11 @@ function App() {
       {toast.readers?.length ? toast.readers.map((a) => <Worker key={a} agent={a} size={18} />) : <Check />}
       <span>{toast.text}</span>
       {!!toast.undo && !compact && (
-        <button className="secondary" disabled={busy} onClick={() => takeBack(toast.undo!)}>
+        <button
+          className="secondary"
+          disabled={busy}
+          onClick={() => direct({ kind: 'undo', id: toast.undo! })}
+        >
           Undo
         </button>
       )}
@@ -1417,13 +1580,14 @@ function App() {
           <i data-tauri-drag-region />
           <select aria-label="Place" value={scope} onChange={(e) => reset(e.target.value)}>
             <option value="">Personal</option>
-            {data.recent.map((p) => (
-              <option key={p} value={p}>
-                {basename(p)}
+            {projects.map(({ path, gone }) => (
+              <option key={path} value={path} disabled={gone}>
+                {basename(path)}
+                {above(path) && ' · ' + above(path)}
               </option>
             ))}
           </select>
-          <button title="Open project…" aria-label="Open project" onClick={project}>
+          <button title="Add projects…" aria-label="Add projects" onClick={project}>
             <FolderOpen />
           </button>
           {many && (
@@ -1478,7 +1642,6 @@ function App() {
             </>
           )}
           <i data-tauri-drag-region />
-          {w.draft && !scope && <small className="cut">Your tools use {w.active_name}</small>}
           {!left && (
             <button
               title="Search"
@@ -1508,6 +1671,37 @@ function App() {
         {recovery}
         <div className="work">
           <div className="center">
+            {w.draft && (
+              <div className="bar wrap banner">
+                <span>
+                  <b>{prefix}</b>{' '}
+                  {scope
+                    ? 'is a saved copy. The project itself stays as it is.'
+                    : 'is not in use. Your tools follow ' + w.active_name + '.'}
+                </span>
+                <i />
+                <button
+                  className="secondary"
+                  aria-pressed={page === 'compare'}
+                  onClick={() =>
+                    go({
+                      file: '',
+                      query: '',
+                      agent: null,
+                      page: page === 'compare' ? 'overview' : 'compare',
+                    })
+                  }
+                >
+                  <GitCompareArrows />
+                  {differences.length ? plural(differences.length, 'difference') : 'No differences'}
+                </button>
+                {!scope && (
+                  <button className="primary" disabled={busy} onClick={() => use(w.selected)}>
+                    Use this profile…
+                  </button>
+                )}
+              </div>
+            )}
             <article ref={scroll}>
               {file ? (
                 editor || <p>This file is gone.</p>

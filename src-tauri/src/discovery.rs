@@ -50,7 +50,7 @@ pub struct Item {
     pub modified: u64,
 }
 impl Item {
-    /// Profiles take text files on their own, and skills only when someone picks them.
+    /// Profiles start with a copy of the text files. A skill follows the live one until it is changed.
     pub fn in_profiles(&self) -> bool {
         self.locked.is_none() && self.kind != "skill"
     }
@@ -225,6 +225,55 @@ impl Inventory {
             .or_else(|| path.ancestors().find_map(|p| self.places.get(p)))
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// A profile without this skill folder: tools that came through it lose the skill.
+    pub fn drop_skill(&mut self, path: &Path) {
+        self.routes.remove(path);
+        let Some(key) = self
+            .files
+            .iter()
+            .find(|(key, i)| *key == path || i.path == path || i.aliases.iter().any(|a| a == path))
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        let item = self.files.get_mut(&key).unwrap();
+        item.aliases.retain(|a| a != path);
+        if key == path || (item.path == path && item.aliases.is_empty()) {
+            self.files.remove(&key);
+            return;
+        }
+        if item.path == path {
+            item.path = item.aliases.remove(0);
+        }
+        let ways: Vec<_> = [&item.path]
+            .into_iter()
+            .chain(&item.aliases)
+            .filter_map(|p| self.routes.get(p))
+            .collect();
+        item.readers
+            .retain(|r| ways.iter().any(|ids| ids.contains(r)));
+    }
+
+    /// A profile with a link at `path` that leads to the skill file `target`.
+    pub fn link_skill(&mut self, path: &Path, target: &Path) {
+        let readers = self.readers(path.parent().unwrap_or(path));
+        self.routes.insert(path.into(), readers.clone());
+        if let Some(item) = self.files.get_mut(target) {
+            if item.path != path && !item.aliases.iter().any(|a| a == path) {
+                item.aliases.push(path.into());
+            }
+            for id in readers {
+                if !item.readers.contains(&id) {
+                    item.readers.push(id);
+                }
+            }
+        } else if let Ok(text @ Some(_)) = read(target) {
+            let mut item = describe(path, "skill", &readers, text);
+            item.locked = Some(ELSEWHERE);
+            self.files.insert(target.into(), item);
+        }
     }
 
     fn add(

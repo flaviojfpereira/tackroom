@@ -35,20 +35,22 @@ fn show_capture(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn choose_project(
-    app: tauri::AppHandle,
-    state: Shared<'_>,
-) -> Result<Option<PathBuf>, String> {
-    let Some(folder) = app.dialog().file().blocking_pick_folder() else {
-        return Ok(None);
-    };
-    let path = folder
-        .into_path()
-        .map_err(|e| e.to_string())?
-        .canonicalize()
-        .map_err(|e| e.to_string())?;
-    state.lock().map_err(|e| e.to_string())?.remember(&path)?;
-    Ok(Some(path))
+async fn choose_projects(app: tauri::AppHandle, state: Shared<'_>) -> Result<Vec<PathBuf>, String> {
+    let mut paths = vec![];
+    for folder in app
+        .dialog()
+        .file()
+        .blocking_pick_folders()
+        .unwrap_or_default()
+    {
+        let path = folder.into_path().map_err(error)?;
+        paths.push(path.canonicalize().map_err(error)?);
+    }
+    let store = state.lock().map_err(error)?;
+    for path in &paths {
+        store.remember(path)?;
+    }
+    Ok(paths)
 }
 
 #[tauri::command]
@@ -190,7 +192,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             snapshot,
             show_capture,
-            choose_project,
+            choose_projects,
             revision,
             preview,
             manage,

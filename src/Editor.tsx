@@ -220,7 +220,7 @@ export function Composer({
   named: boolean
 }) {
   const { destinations, files } = data.inventory
-  const { selected, draft, profiles } = data.workspace
+  const { selected, profiles } = data.workspace
   const key = JSON.stringify(['compose', scope, selected, compact])
   const [text, setText] = useState(() => localStorage.getItem(key) ?? '')
   const [chosen, setChosen] = useState<Agent[]>(() => JSON.parse(localStorage.getItem('targets') ?? '[]'))
@@ -310,7 +310,6 @@ export function Composer({
               <small className="cut">
                 Adds to {paths.map((p) => basename(p)).join(' and ')}
                 {named && ' in ' + (profiles.find((p) => p.id === selected)?.name ?? 'the project')}
-                {draft && ' · draft'}
                 {others.length > 0 && ' · also read by ' + others.join(', ')}
               </small>
             ) : (

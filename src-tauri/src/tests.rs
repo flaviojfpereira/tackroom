@@ -251,7 +251,7 @@ fn duplicate(s: &Store) {
     commit(
         s,
         Request {
-            name: "Experimental".into(),
+            name: format!("Experimental {}", s.generation().unwrap()),
             ..request(s, "duplicate", 1)
         },
     )
@@ -904,7 +904,7 @@ fn skills_can_be_edited_undone_and_restored() {
 }
 
 #[test]
-fn skills_in_a_profile_are_edited_there_and_others_stay_out() {
+fn skills_in_a_profile_are_edited_there_and_others_follow_the_live_ones() {
     let f = Fixture::new();
     let s = &f.0;
     let p = f.put(".claude/skills/build/SKILL.md", DOC);
@@ -932,16 +932,33 @@ fn skills_in_a_profile_are_edited_there_and_others_stay_out() {
     assert_eq!(fs::read_to_string(&p).unwrap(), DOC);
     let inv = s.view("", 2).unwrap().inventory;
     assert_eq!(inv.files[&p].text.as_deref(), Some(next.as_str()));
-    assert!(inv.files[&p].locked.is_none() && inv.files[&other].locked.is_some());
+    assert!(inv.files[&p].locked.is_none() && inv.files[&other].locked.is_none());
     commit(s, request(s, "switch", 2));
     assert_eq!(fs::read_to_string(&p).unwrap(), next);
     let changed = "---\nname: other\ndescription: Edited\n---\n";
     let before = fs::read_to_string(&other).unwrap();
     s.apply("", &[edit(&other, Some(&before), changed)])
         .unwrap();
+    let text = |profile| {
+        let inv = s.view("", profile).unwrap().inventory;
+        inv.files[&other].text.clone().unwrap()
+    };
+    assert_eq!(text(1), changed);
     commit(s, request(s, "switch", 1));
     assert_eq!(fs::read_to_string(&p).unwrap(), DOC);
     assert_eq!(fs::read_to_string(&other).unwrap(), changed);
+
+    commit(
+        s,
+        Request {
+            edits: vec![edit(&other, Some(changed), &before)],
+            ..request(s, "edit", 2)
+        },
+    );
+    assert_eq!(fs::read_to_string(&other).unwrap(), changed);
+    assert_eq!((text(1), text(2)), (changed.into(), before.clone()));
+    commit(s, request(s, "switch", 2));
+    assert_eq!(fs::read_to_string(&other).unwrap(), before);
 }
 
 #[test]
@@ -1050,4 +1067,340 @@ fn a_linked_skills_folder_is_read_by_both_tools() {
     let inv = f.0.snapshot("").unwrap().inventory;
     assert_eq!(inv.files[&p].readers.len(), 4);
     assert!(inv.files[&p].locked.is_none() && inv.alerts.is_empty());
+}
+
+/// One skill shared by link, one that links out of the scanned folders, and one plain skill.
+fn linked_skills(f: &Fixture) -> Vec<PathBuf> {
+    let home = &f.0.roots.home;
+    let doc = |name: &str| format!("---\nname: {name}\ndescription: About {name}\n---\nText\n");
+    f.put(".claude/skills/build/SKILL.md", &doc("build"));
+    f.put(".claude/skills/build/scripts/go", "x");
+    f.put(".claude/skills/synced/1/talk/SKILL.md", &doc("talk"));
+    f.put(".claude/skills/plain/SKILL.md", &doc("plain"));
+    let links = home.join(".agents/skills");
+    fs::create_dir_all(&links).unwrap();
+    for (name, to) in [("build", "build"), ("talk", "synced/1/talk")] {
+        std::os::unix::fs::symlink(home.join(".claude/skills").join(to), links.join(name)).unwrap();
+    }
+    [
+        ".claude/skills/build/SKILL.md",
+        ".claude/skills/synced/1/talk/SKILL.md",
+        ".claude/skills/plain/SKILL.md",
+    ]
+    .map(|p| home.join(p))
+    .to_vec()
+}
+/// Every file and link below a folder, to prove that nothing was lost or left behind.
+fn tree(dir: &Path) -> Vec<String> {
+    let mut out = vec![];
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_symlink() {
+            out.push(format!("{p:?} -> {:?}", fs::read_link(&p).unwrap()));
+        } else if p.is_dir() {
+            out.extend(tree(&p));
+        } else {
+            out.push(format!("{p:?} {:?}", fs::read(&p).unwrap()));
+        }
+    }
+    out.sort();
+    out
+}
+fn skills(f: &Fixture) -> Vec<String> {
+    [".claude/skills", ".agents/skills"]
+        .iter()
+        .flat_map(|d| tree(&f.0.roots.home.join(d)))
+        .collect()
+}
+fn turn(s: &Store, kind: &str, profile: i64, paths: &[PathBuf]) {
+    commit(
+        s,
+        Request {
+            paths: paths.to_vec(),
+            ..request(s, kind, profile)
+        },
+    )
+}
+
+#[test]
+fn a_profile_turns_skills_off_and_gives_them_back() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let [build, talk, plain] = &linked_skills(&f)[..] else {
+        unreachable!()
+    };
+    let all = skills(&f);
+    duplicate(s);
+    turn(s, "skill off", 2, &[build.clone(), talk.clone()]);
+    assert_eq!(
+        skills(&f),
+        all,
+        "a profile that is not in use stays off disk"
+    );
+    let seen = s.view("", 2).unwrap();
+    assert!(!seen.inventory.files.contains_key(build) && !seen.inventory.files.contains_key(talk));
+    assert!(seen.inventory.files[plain].locked.is_none());
+    let off = seen.workspace.off;
+    assert_eq!(
+        off.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
+        ["build", "talk"]
+    );
+    assert_eq!(off[0].readers.len(), 4);
+    assert!(s.snapshot("").unwrap().workspace.off.is_empty());
+
+    commit(s, request(s, "switch", 2));
+    let home = &s.roots.home;
+    assert!(!home.join(".claude/skills/build").exists());
+    assert!(
+        fs::read_dir(home.join(".agents/skills"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(talk.exists(), "only the link goes, not what it points to");
+    let daily = s.view("", 1).unwrap().inventory;
+    assert_eq!(daily.files[build].readers.len(), 4);
+    assert_eq!(daily.files[build].aliases.len(), 1);
+    assert_eq!(
+        daily.files[talk].readers,
+        ["Codex", "Antigravity", "Copilot"]
+    );
+
+    let off = s.snapshot("").unwrap().workspace.off;
+    assert_eq!(off.len(), 2);
+    turn(s, "skill on", 2, &[off[0].id.clone()]);
+    assert!(build.exists() && home.join(".agents/skills/build/scripts/go").exists());
+    assert_eq!(s.snapshot("").unwrap().workspace.off.len(), 1);
+
+    commit(s, request(s, "switch", 1));
+    assert_eq!(skills(&f), all);
+    assert!(s.snapshot("").unwrap().workspace.off.is_empty());
+}
+
+#[test]
+fn turning_a_skill_off_leaves_other_profiles_alone() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let [build, talk, _] = &linked_skills(&f)[..] else {
+        unreachable!()
+    };
+    let all = skills(&f);
+    duplicate(s);
+    duplicate(s);
+    turn(s, "skill off", 2, std::slice::from_ref(build));
+    commit(s, request(s, "switch", 2));
+    assert!(!build.exists());
+    let other = s.view("", 3).unwrap();
+    assert_eq!(other.inventory.files[build].readers.len(), 4);
+    assert!(other.workspace.off.is_empty());
+
+    commit(
+        s,
+        Request {
+            name: "From the second".into(),
+            ..request(s, "duplicate", 2)
+        },
+    );
+    assert_eq!(s.view("", 4).unwrap().workspace.off[0].name, "build");
+    commit(s, request(s, "switch", 3));
+    assert_eq!(skills(&f), all);
+
+    turn(s, "skill off", 3, std::slice::from_ref(talk));
+    assert!(!s.roots.home.join(".agents/skills/talk").is_symlink());
+    assert!(s.view("", 1).unwrap().inventory.files.contains_key(talk));
+    let group = &s.snapshot("").unwrap().workspace.groups[0];
+    assert!(group.undo);
+    assert_eq!(group.label, "Turned off talk");
+    let id = group.id;
+    commit(
+        s,
+        Request {
+            id,
+            ..request(s, "undo", 3)
+        },
+    );
+    assert_eq!(skills(&f), all);
+}
+
+#[test]
+fn a_skill_turned_off_in_the_profile_in_use_is_kept_and_comes_back() {
+    let f = Fixture::new();
+    let db = f.0.roots.home.join("profile.db");
+    let reopen = || {
+        Store::new(
+            f.0.roots.clone(),
+            rusqlite::Connection::open(&db).unwrap(),
+            false,
+        )
+        .unwrap()
+    };
+    let paths = linked_skills(&f);
+    let all = skills(&f);
+    for stop in 0..=4 {
+        let s = reopen();
+        let req = Request {
+            paths: paths.clone(),
+            ..request(&s, "skill off", 0)
+        };
+        assert_eq!(s.preview(req).unwrap().changes.len(), 4);
+        let plan = s.pending.take().unwrap().plan;
+        let id = s.journal(&plan).unwrap();
+        s.start_replacement(id, stop).unwrap();
+        for (p, d) in plan.changes.iter().take(stop) {
+            crate::bundle::replace(p, &d.before, &d.after).unwrap();
+        }
+        drop(s);
+        let s = reopen();
+        assert_eq!(skills(&f), all, "stopped after {stop}");
+        assert!(s.snapshot("").unwrap().workspace.off.is_empty());
+    }
+    turn(&reopen(), "skill off", 0, &paths);
+    assert!(paths.iter().filter(|p| p.exists()).count() == 1);
+    let s = reopen();
+    let ids: Vec<_> = s
+        .snapshot("")
+        .unwrap()
+        .workspace
+        .off
+        .into_iter()
+        .map(|o| o.id)
+        .collect();
+    assert_eq!(ids.len(), 3);
+    turn(&s, "skill on", 0, &ids);
+    assert_eq!(skills(&f), all);
+    assert!(s.snapshot("").unwrap().workspace.off.is_empty());
+}
+
+#[test]
+fn a_skill_changed_before_the_switch_comes_back_changed() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let build = &linked_skills(&f)[0];
+    duplicate(s);
+    turn(s, "skill off", 2, std::slice::from_ref(build));
+    let old = fs::read_to_string(build).unwrap();
+    let new = old.replace("Text", "Newer text");
+    s.apply("", &[edit(build, Some(&old), &new)]).unwrap();
+    commit(s, request(s, "switch", 2));
+    let id = s.snapshot("").unwrap().workspace.off[0].id.clone();
+    turn(s, "skill on", 2, &[id]);
+    assert_eq!(fs::read_to_string(build).unwrap(), new);
+}
+
+#[test]
+fn a_crash_while_skills_go_away_puts_everything_back() {
+    let f = Fixture::new();
+    let db = f.0.roots.home.join("profile.db");
+    let reopen = || {
+        Store::new(
+            f.0.roots.clone(),
+            rusqlite::Connection::open(&db).unwrap(),
+            false,
+        )
+        .unwrap()
+    };
+    let paths = linked_skills(&f);
+    let all = skills(&f);
+    let s = reopen();
+    duplicate(&s);
+    turn(&s, "skill off", 2, &paths);
+    drop(s);
+    for stop in 0..=4 {
+        let s = reopen();
+        assert_eq!(
+            s.preview(request(&s, "switch", 2)).unwrap().changes.len(),
+            4
+        );
+        let plan = s.pending.take().unwrap().plan;
+        let id = s.journal(&plan).unwrap();
+        s.start_replacement(id, stop).unwrap();
+        for (p, d) in plan.changes.iter().take(stop) {
+            crate::bundle::replace(p, &d.before, &d.after).unwrap();
+        }
+        assert_eq!(skills(&f) == all, stop == 0);
+        drop(s);
+        drop(reopen());
+        assert_eq!(skills(&f), all, "stopped after {stop}");
+    }
+}
+
+#[test]
+fn skills_outside_reach_and_in_projects_cannot_be_turned_off() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let home = &s.roots.home;
+    let far = f.put("elsewhere/far/SKILL.md", DOC);
+    fs::create_dir_all(home.join(".gemini")).unwrap();
+    std::os::unix::fs::symlink(home.join("elsewhere"), home.join(".gemini/skills")).unwrap();
+    let off = |scope: &str, p: &Path| {
+        s.preview(Request {
+            scope: scope.into(),
+            paths: vec![p.into()],
+            ..request(s, "skill off", 0)
+        })
+        .is_err()
+    };
+    assert!(s.snapshot("").unwrap().inventory.files.contains_key(&far));
+    assert!(off("", &far));
+    let p = f.put("repo/.claude/skills/build/SKILL.md", DOC);
+    let repo = home.join("repo");
+    s.remember(&repo).unwrap();
+    assert!(off(repo.to_str().unwrap(), &p));
+    assert!(far.exists() && p.exists());
+}
+
+#[test]
+fn profiles_saved_before_skills_could_be_off_still_open() {
+    let f = Fixture::new();
+    let s = &f.0;
+    f.put(".claude/CLAUDE.md", "a");
+    duplicate(s);
+    let data: Vec<u8> =
+        s.db.query_row("SELECT data FROM profiles WHERE id=2", [], |r| r.get(0))
+            .unwrap();
+    let mut old: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert!(old.as_object_mut().unwrap().remove("off").is_some());
+    s.db.execute(
+        "UPDATE profiles SET data=? WHERE id=2",
+        [serde_json::to_vec(&old).unwrap()],
+    )
+    .unwrap();
+    assert!(s.view("", 2).unwrap().workspace.draft);
+}
+
+#[test]
+fn every_project_stays_listed_and_missing_ones_are_marked() {
+    let f = Fixture::new();
+    let s = &f.0;
+    for i in 0..12 {
+        let p = f.put(&format!("code/{i}/AGENTS.md"), "x");
+        s.remember(p.parent().unwrap()).unwrap();
+    }
+    let gone = s.roots.home.join("code/3");
+    fs::remove_dir_all(&gone).unwrap();
+    let list = s.snapshot("").unwrap().recent;
+    assert_eq!(list.len(), 12);
+    for p in &list {
+        assert_eq!(p.gone, Path::new(&p.path) == gone, "{}", p.path);
+    }
+}
+
+#[test]
+fn only_an_archived_profile_can_be_deleted() {
+    let f = Fixture::new();
+    let s = &f.0;
+    f.put(".claude/CLAUDE.md", "a");
+    duplicate(s);
+    assert!(s.manage(&request(s, "delete profile", 2)).is_err());
+    assert!(s.manage(&request(s, "delete profile", 1)).is_err());
+    s.manage(&request(s, "archive", 2)).unwrap();
+    s.manage(&request(s, "delete profile", 2)).unwrap();
+    assert!(s.manage(&request(s, "restore profile", 2)).is_err());
+    let left = s.snapshot("").unwrap().workspace;
+    assert_eq!((left.profiles.len(), left.personal.len()), (1, 1));
+    duplicate(s);
+    assert!(
+        s.view("", 3).unwrap().workspace.draft,
+        "ids are never reused"
+    );
 }

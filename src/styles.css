@@ -396,13 +396,11 @@ header {
 .side .on button {
   color: white;
 }
-.side > button[aria-current='location'],
 .navrow:has([aria-current='location']) {
   background: var(--selected) !important;
 }
 .side .brand button,
-.side .sectiontitle button,
-.side .navrow button + button {
+.side .navrow .menu > button {
   padding: 5px;
   min-height: 26px;
 }
@@ -462,12 +460,31 @@ nav {
   border-radius: 7px;
   gap: 0;
 }
-.navrow .remove {
+.navrow .menu > button {
   opacity: 0;
 }
-.navrow:hover .remove,
-.navrow .remove:focus-visible {
+.navrow:is(:hover, :has([aria-current='location'])) .menu > button,
+.navrow .menu > button:is(:focus-visible, [aria-expanded='true']) {
   opacity: 1;
+}
+.navrow.under {
+  margin-left: 16px;
+}
+.side section {
+  display: grid;
+  gap: 2px;
+}
+.side .sectiontitle small {
+  font-size: 11.5px;
+  color: #6f6f6f;
+  padding-right: 8px;
+}
+.side details span {
+  padding: 6px 10px;
+  color: var(--muted);
+}
+.side .sheet {
+  min-width: 170px;
 }
 .letter {
   font-size: 11px;
@@ -487,6 +504,43 @@ nav {
 }
 .live {
   color: #74cba4;
+}
+
+/* On and off */
+button[role='switch'] {
+  flex: none;
+  width: 30px;
+  height: 18px;
+  padding: 2px;
+  border-radius: 9px;
+  background: #333;
+}
+button[role='switch']::before {
+  content: '';
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #a8a8a8;
+  transition: transform 140ms ease-out;
+}
+button[role='switch'][aria-checked='true'] {
+  background: #2c6b50;
+}
+button[role='switch'][aria-checked='true']::before {
+  background: white;
+  transform: translateX(12px);
+}
+.row.off :is(b, small, svg) {
+  opacity: 0.6;
+}
+.banner {
+  flex: none;
+  margin: 0 2px 6px;
+  padding: 8px 8px 8px 14px;
+  border-radius: 10px;
+  background: #14120b;
+  border: 1px solid #332c17;
+  color: var(--soft);
 }
 
 /* Main column */

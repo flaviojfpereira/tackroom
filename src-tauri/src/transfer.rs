@@ -143,10 +143,7 @@ pub fn prepare(
             }
             return Err("There is already a link with this name. Choose a new name.".into());
         }
-        let mut before = current(&dest)?;
-        if plan.draft != 0 && before == Image::Missing {
-            before = disk.clone()
-        }
+        let before = current(&dest)?;
         if before != Image::Missing && before.text().is_none() {
             return Err("Refusing to replace a non-skill folder".into());
         }

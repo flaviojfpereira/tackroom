@@ -1,6 +1,6 @@
 use crate::{
     bundle::{Image, replace, space},
-    discovery::{Inventory, Item, Roots, metadata, modular},
+    discovery::{Inventory, Item, Roots, metadata, modular, read},
     store::{Edit, Store, check_parents, error, location},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -80,6 +80,9 @@ struct State {
     project: Option<PathBuf>,
     base: Files,
     files: Files,
+    /// What a skill looked like when it was turned off here, so it can come back.
+    #[serde(default)]
+    off: Files,
 }
 impl State {
     fn map_paths(&mut self, storing: bool) -> Result<()> {
@@ -89,7 +92,7 @@ impl State {
             ("codex", Some(&self.roots.codex)),
             ("home", Some(&self.roots.home)),
         ];
-        for files in [&mut self.files, &mut self.base] {
+        for files in [&mut self.files, &mut self.base, &mut self.off] {
             let mut out = Files::new();
             for (p, img) in std::mem::take(files) {
                 let mapped = bindings
@@ -138,6 +141,14 @@ pub struct Profile {
     revision: i64,
     parent: Option<i64>,
 }
+/// A skill that is turned off. `id` is its own folder, which links can lead to.
+#[derive(Serialize)]
+pub struct Off {
+    pub id: PathBuf,
+    pub name: String,
+    description: String,
+    pub readers: Vec<&'static str>,
+}
 #[derive(Serialize)]
 pub struct Group {
     pub id: i64,
@@ -163,7 +174,10 @@ fn mark(img: &Image) -> u64 {
 }
 #[derive(Serialize)]
 pub struct Workspace {
+    /// The profiles or snapshots of the open place.
     pub profiles: Vec<Profile>,
+    pub personal: Vec<Profile>,
+    pub off: Vec<Off>,
     pub active: i64,
     pub selected: i64,
     pub draft: bool,
@@ -229,7 +243,7 @@ pub struct Plan {
 }
 impl Plan {
     fn label(&self) -> String {
-        let names: Vec<_> = self
+        let mut names: Vec<_> = self
             .changes
             .keys()
             .map(|p| {
@@ -241,10 +255,14 @@ impl Plan {
             })
             .map(|p| p.file_name().unwrap_or_default().to_string_lossy())
             .collect();
+        let mut seen = HashSet::new();
+        names.retain(|n| seen.insert(n.clone()));
         let what = match self.kind.as_str() {
             "restore" => "Restored ",
             "undo" => "Undid ",
             "copy" => "Copied ",
+            "skill off" => "Turned off ",
+            "skill on" => "Turned on ",
             "switch" => "Switched profile · ",
             "import" => "Updated from the live files · ",
             "promote" => "Copied from a profile · ",
@@ -252,17 +270,19 @@ impl Plan {
         };
         let more = names.len().saturating_sub(3);
         format!(
-            "{what}{}{}{}",
+            "{what}{}{}",
             names[..names.len() - more].join(", "),
             if more > 0 {
                 format!(" and {more} more")
             } else {
                 String::new()
-            },
-            if self.draft != 0 { " · draft" } else { "" }
+            }
         )
     }
     fn detail(&self) -> String {
+        if self.kind.starts_with("skill ") {
+            return String::new();
+        }
         self.changes
             .values()
             .find_map(|d| {
@@ -313,6 +333,10 @@ pub struct Change {
     bytes: u64,
 }
 impl Delta {
+    /// A skill folder or link that goes away.
+    fn gone(&self, path: &Path) -> bool {
+        is_skill(path) && self.after == Image::Missing && self.before != Image::Missing
+    }
     fn view(&self, path: &Path) -> Change {
         let mut a = BTreeMap::new();
         let mut b = BTreeMap::new();
@@ -386,12 +410,26 @@ fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
 fn is_skill(p: &Path) -> bool {
     p.parent().is_some_and(|d| d.ends_with("skills")) && p.extension().is_none_or(|e| e != "md")
 }
+/// The folder a skill entry stands for: itself, or where its link leads.
+fn own_folder(p: &Path, img: &Image) -> PathBuf {
+    let Image::Link(to) = img else {
+        return p.into();
+    };
+    let to = p.parent().unwrap_or(p).join(to);
+    match (to.parent().map(Path::canonicalize), to.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => to,
+    }
+}
 fn managed(p: &Path) -> Result<Image> {
     let skill = is_skill(p);
-    check_parents(p)?;
     let img = Image::load(p)?;
+    if !matches!(img, Image::Link(_)) {
+        check_parents(p)?;
+    }
     match &img {
         Image::Missing => (),
+        Image::Link(_) if skill => (),
         Image::File(bytes, _)
             if !skill
                 && bytes.len() <= crate::discovery::MAX_BYTES as usize
@@ -417,6 +455,13 @@ fn overlay(inv: &mut Inventory, state: &State) {
         } else {
             path.clone()
         };
+        if skill && img == &Image::Missing {
+            inv.drop_skill(&p);
+            continue;
+        }
+        if matches!(img, Image::Link(_)) {
+            continue;
+        }
         if img == &Image::Missing && !inv.destinations.values().any(|d| *d == p) {
             inv.files.remove(&p);
             continue;
@@ -467,16 +512,24 @@ fn overlay(inv: &mut Inventory, state: &State) {
             },
         );
     }
-    for (p, item) in &mut inv.files {
-        let key = if item.kind == "skill" {
-            p.parent().unwrap_or(p)
-        } else {
-            p
-        };
-        if item.locked.is_none() && !state.files.contains_key(key) {
-            item.locked = Some("It is not part of this profile.");
+    for (path, img) in &state.files {
+        if matches!(img, Image::Link(_)) {
+            let target = own_folder(path, img).join("SKILL.md");
+            inv.link_skill(&path.join("SKILL.md"), &target);
         }
     }
+}
+/// The skills a profile turned off, each with every folder and link that has to come back.
+fn turned_off(state: &State, now: impl Fn(&Path) -> Result<Image>) -> BTreeMap<PathBuf, Files> {
+    let mut out = BTreeMap::<_, Files>::new();
+    for (p, img) in &state.off {
+        if now(p) == Ok(Image::Missing) {
+            out.entry(own_folder(p, img))
+                .or_default()
+                .insert(p.clone(), img.clone());
+        }
+    }
+    out
 }
 impl Store {
     pub fn generation(&self) -> Result<i64> {
@@ -506,6 +559,7 @@ impl Store {
                 project: None,
                 files: Files::new(),
                 base: Files::new(),
+                off: Files::new(),
             }
         };
         if s.roots != self.roots {
@@ -531,8 +585,14 @@ impl Store {
         };
         let draft = selected != 0 && selected != active;
         let mut changes = vec![];
-        if draft {
-            let state = self.state(scope, selected)?;
+        let state = if draft {
+            Some(self.state(scope, selected)?)
+        } else if scope.is_empty() {
+            self.state(scope, active).ok()
+        } else {
+            None
+        };
+        if let Some(state) = state.as_ref().filter(|_| draft) {
             for (p, after) in &state.files {
                 let before = match managed(p) {
                     Ok(image) => image,
@@ -553,12 +613,45 @@ impl Store {
                     )
                 }
             }
-            overlay(inv, &state);
+            overlay(inv, state);
         }
-        let profiles = self
+        let off = state
+            .iter()
+            .flat_map(|s| {
+                turned_off(s, |p| match s.files.get(p).filter(|_| draft) {
+                    Some(img) => Ok(img.clone()),
+                    None => Image::load(p),
+                })
+            })
+            .map(|(id, entries)| {
+                let text = match entries.get(&id) {
+                    Some(img) => img.text().map(String::from),
+                    None => read(&id.join("SKILL.md")).ok().flatten(),
+                };
+                let (mut name, description, _) =
+                    metadata(&text.unwrap_or_default(), "skill", false);
+                if name.is_empty() {
+                    name = id.file_name().unwrap_or_default().to_string_lossy().into();
+                }
+                let mut readers = vec![];
+                for who in entries.keys().flat_map(|p| inv.readers(p)) {
+                    if !readers.contains(&who) {
+                        readers.push(who);
+                    }
+                }
+                Off {
+                    id,
+                    name,
+                    description,
+                    readers,
+                }
+            })
+            .collect();
+        let list = |scope: &str| {
+            self
             .db
             .prepare(
-                "SELECT id,name,archived,revision,parent FROM profiles WHERE scope=? ORDER BY id",
+                "SELECT id,name,archived,revision,parent FROM profiles WHERE scope=? AND archived<2 ORDER BY id",
             )
             .map_err(error)?
             .query_map([scope], |r| {
@@ -571,8 +664,9 @@ impl Store {
                 })
             })
             .map_err(error)?
-            .collect::<std::result::Result<_, _>>()
-            .map_err(error)?;
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(error)
+        };
         let groups = self.groups(scope, active, if draft { selected } else { 0 })?;
         let storage = self
             .db
@@ -589,7 +683,9 @@ impl Store {
             })
             .map_err(error)?;
         Ok(Workspace {
-            profiles,
+            profiles: list(scope)?,
+            personal: list("")?,
+            off,
             active,
             selected,
             draft,
@@ -634,14 +730,31 @@ impl Store {
         } else {
             None
         };
+        let name = |id: i64| -> Result<String> {
+            self.db
+                .query_row("SELECT name FROM profiles WHERE id=?", [id], |r| r.get(0))
+                .map_err(error)
+        };
         let mut now = BTreeMap::new();
         Ok(rows
             .into_iter()
             .enumerate()
             .map(|(i, (mut group, marks))| {
+                let marks = marks.and_then(|m| decode::<Marks>(&m).ok());
+                if let Some(m) = &marks {
+                    if m.from != m.to
+                        && let Ok(to) = name(m.to)
+                    {
+                        (group.label, group.detail) = (format!("Switched to {to}"), String::new());
+                    } else if m.draft != 0
+                        && let Ok(only) = name(m.draft)
+                    {
+                        group.label = format!("{} · only in {only}", group.label);
+                    }
+                }
                 group.undo = marks
-                    .and_then(|m| decode::<Marks>(&m).ok())
-                    .filter(|m| m.to == active && m.draft == draft && (m.from == m.to || i == 0))
+                    .filter(|m| m.to == active && m.draft == draft)
+                    .filter(|m| m.from == m.to || (i == 0 && self.state("", m.from).is_ok()))
                     .is_some_and(|m| {
                         m.after.into_iter().all(|(p, after)| {
                             *now.entry(p).or_insert_with_key(|p| match &state {
@@ -673,8 +786,8 @@ impl Store {
             return Ok(());
         }
         let name = req.name.trim();
-        if req.kind == "rename" && (name.is_empty() || name.len() > 80) {
-            return Err("Choose a short profile name".into());
+        if req.kind == "rename" {
+            self.check_name(&req.scope, name, req.profile)?;
         }
         let tx = self.db.unchecked_transaction().map_err(error)?;
         let sql = match req.kind.as_str() {
@@ -683,7 +796,11 @@ impl Store {
                 "UPDATE profiles SET archived=1 WHERE scope=?1 AND id=?2 AND ?3 IS NOT NULL"
             }
             "restore profile" => {
-                "UPDATE profiles SET archived=0 WHERE scope=?1 AND id=?2 AND ?3 IS NOT NULL"
+                "UPDATE profiles SET archived=0 WHERE scope=?1 AND id=?2 AND archived=1 AND ?3 IS NOT NULL"
+            }
+            // The row stays, so a new profile never gets the number of a deleted one.
+            "delete profile" => {
+                "UPDATE profiles SET archived=2,data=NULL,name='deleted '||id WHERE scope=?1 AND id=?2 AND archived=1 AND ?3 IS NOT NULL"
             }
             _ => return Err("Cannot modify the active profile this way".into()),
         };
@@ -694,9 +811,31 @@ impl Store {
         {
             return Err("Unknown profile".into());
         }
+        if req.kind == "delete profile" {
+            tx.execute(
+                "DELETE FROM revisions WHERE scope=?",
+                [format!("draft/{}", req.profile)],
+            )
+            .map_err(error)?;
+        }
         tx.execute("UPDATE workspace SET generation=generation+1", [])
             .map_err(error)?;
         tx.commit().map_err(error)
+    }
+    fn check_name(&self, scope: &str, name: &str, id: i64) -> Result<()> {
+        if name.is_empty() || name.len() > 80 {
+            return Err("Choose a short name".into());
+        }
+        let taken = self
+            .db
+            .prepare("SELECT 1 FROM profiles WHERE scope=? AND name=? AND id<>?")
+            .map_err(error)?
+            .exists(params![scope, name, id])
+            .map_err(error)?;
+        if taken {
+            return Err(format!("There is already a {name}. Choose another name."));
+        }
+        Ok(())
     }
     fn guard(&self, req: &Request) -> Result<()> {
         if self.pending_operation()?.is_some() {
@@ -744,18 +883,24 @@ impl Store {
                 .collect(),
         };
         let current = |p: &Path| -> Result<Image> {
-            if let Some(s) = &state {
-                return Ok(s.files.get(p).cloned().unwrap_or_default());
+            match state.as_ref().and_then(|s| s.files.get(p)) {
+                Some(img) => Ok(img.clone()),
+                None => Image::load(p),
             }
-            Image::load(p)
         };
         match r.kind.as_str() {
             "duplicate" => {
-                if plan.name.is_empty() || plan.name.len() > 80 {
-                    return Err("Choose a short profile name".into());
-                }
-                let mut files = state.as_ref().map(|s| s.files.clone()).unwrap_or_default();
+                self.check_name(&r.scope, &plan.name, 0)?;
+                let (mut files, mut off) = state
+                    .as_ref()
+                    .map(|s| (s.files.clone(), s.off.clone()))
+                    .unwrap_or_default();
                 if state.is_none() {
+                    if r.scope.is_empty() {
+                        let shelf = turned_off(&self.state("", active)?, Image::load);
+                        off = shelf.into_values().flatten().collect();
+                        files.extend(off.keys().map(|p| (p.clone(), Image::Missing)));
+                    }
                     for (p, item) in &inv.files {
                         if item.in_profiles() {
                             if let Err(e) = check_parents(p) {
@@ -807,6 +952,7 @@ impl Store {
                     },
                     base: files.clone(),
                     files,
+                    off,
                 });
                 plan.notes.push("Stays on this Mac, not encrypted. Settings, passwords and hooks are never included.".into());
             }
@@ -898,6 +1044,73 @@ impl Store {
                     );
                 }
             }
+            "skill off" => {
+                if !r.scope.is_empty() {
+                    return Err("Only personal skills can be turned off".into());
+                }
+                for p in &r.paths {
+                    let item = inv
+                        .files
+                        .get(p)
+                        .filter(|i| i.kind == "skill")
+                        .ok_or("Select a discovered skill")?;
+                    let before = plan.changes.len();
+                    for dir in [&item.path]
+                        .into_iter()
+                        .chain(&item.aliases)
+                        .filter_map(|p| p.parent())
+                    {
+                        // Seen through a linked parent folder, so it goes away with the real one.
+                        if dir.parent().is_none_or(|d| check_parents(d).is_err()) {
+                            continue;
+                        }
+                        let img = current(dir)?;
+                        if img != Image::Missing {
+                            plan.changes.insert(
+                                dir.into(),
+                                Delta {
+                                    before: img,
+                                    after: Image::Missing,
+                                    base: None,
+                                    readers: readers(&inv, dir),
+                                },
+                            );
+                        }
+                    }
+                    if plan.changes.len() == before {
+                        return Err(format!(
+                            "{} lives outside the folders shown here",
+                            item.name
+                        ));
+                    }
+                }
+            }
+            "skill on" => {
+                if !r.scope.is_empty() {
+                    return Err("Only personal skills can be turned on".into());
+                }
+                let shelf = match &state {
+                    Some(s) => turned_off(s, current),
+                    None => turned_off(&self.state("", active)?, current),
+                };
+                for id in &r.paths {
+                    let entries = shelf.get(id).ok_or("This skill is not turned off here")?;
+                    if !entries.contains_key(id) && !id.is_dir() {
+                        return Err(format!("Its folder is gone · {}", id.display()));
+                    }
+                    for (p, img) in entries {
+                        plan.changes.insert(
+                            p.clone(),
+                            Delta {
+                                before: Image::Missing,
+                                after: img.clone(),
+                                base: None,
+                                readers: readers(&inv, p),
+                            },
+                        );
+                    }
+                }
+            }
             "copy" => {
                 let mut sources = self.discover(&r.scope)?;
                 let origin = if r.source != 0 && r.source != active {
@@ -985,14 +1198,27 @@ impl Store {
                 plan.profile = Some(leaving);
             }
             plan.changes.retain(|_, d| d.before != d.after);
+            let shelf: Files = plan
+                .changes
+                .iter()
+                .filter(|(p, d)| r.kind != "undo" && d.gone(p))
+                .map(|(p, d)| (p.clone(), d.before.clone()))
+                .collect();
             if plan.draft != 0 {
                 let mut s = state.ok_or("Missing draft")?;
                 for (p, d) in &plan.changes {
-                    if !s.files.contains_key(p) {
+                    if r.kind.starts_with("skill ") {
+                        s.base.insert(p.clone(), d.after.clone());
+                    } else if !s.files.contains_key(p) {
                         s.base.insert(p.clone(), Image::load(p)?);
                     }
                     s.files.insert(p.clone(), d.after.clone());
                 }
+                s.off.extend(shelf);
+                plan.profile = Some(s);
+            } else if plan.to == plan.from && r.scope.is_empty() && !shelf.is_empty() {
+                let mut s = self.state("", active)?;
+                s.off.extend(shelf);
                 plan.profile = Some(s);
             }
         }
@@ -1020,13 +1246,16 @@ impl Store {
             }
             space(p.parent().ok_or("Invalid location")?, bytes)?;
             if matches!(d.before, Image::Link(_)) {
-                if r.kind != "undo" {
+                if r.kind != "undo" && d.after != Image::Missing {
                     return Err(format!("Refusing to overwrite a link · {}", p.display()));
                 }
             } else {
                 check_parents(p)?;
             }
-            if matches!(d.after, Image::Link(_)) && !matches!(r.kind.as_str(), "copy" | "undo") {
+            if matches!(d.after, Image::Link(_))
+                && !matches!(r.kind.as_str(), "copy" | "undo")
+                && d.before != Image::Missing
+            {
                 return Err("Cannot activate an unverified link".into());
             }
             if Image::load(p)? != d.before {
@@ -1118,17 +1347,22 @@ impl Store {
                     s,
                 )?;
             }
+            if plan.draft == 0
+                && plan.scope.is_empty()
+                && (plan.to != plan.from || plan.kind.starts_with("skill "))
+            {
+                self.settle_others(&plan)?;
+            }
             let key = if plan.draft == 0 {
                 plan.scope.clone()
             } else {
                 format!("draft/{}", plan.draft)
             };
             for (p, d) in &plan.changes {
-                if matches!(d.before, Image::Folder(..) | Image::Link(_))
-                    || matches!(d.after, Image::Folder(..) | Image::Link(_))
-                {
+                if matches!(d.before, Image::Link(_)) || matches!(d.after, Image::Link(_)) {
                     continue;
                 }
+                let p = if is_skill(p) { &p.join("SKILL.md") } else { p };
                 let path = location(p)?;
                 self.observe(&key, path, &d.before.text().map(String::from), true)?;
                 self.record(
@@ -1163,6 +1397,39 @@ impl Store {
             self.recover(false)?;
         }
         result.map(|_| id)
+    }
+    /// A profile follows the live files it never changed. Before those change because another
+    /// profile is used, it keeps what it was following.
+    fn settle_others(&self, plan: &Plan) -> Result<()> {
+        let rows: Vec<(i64, Vec<u8>)> = self
+            .db
+            .prepare("SELECT id,data FROM profiles WHERE scope='' AND data IS NOT NULL AND id<>?")
+            .map_err(error)?
+            .query_map([plan.from], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(error)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(error)?;
+        for (id, data) in rows {
+            let mut s = State::load(&data)?;
+            if s.roots != self.roots {
+                continue;
+            }
+            let old = s.clone();
+            for (p, d) in &plan.changes {
+                if id == plan.to {
+                    if d.gone(p) {
+                        s.off.insert(p.clone(), d.before.clone());
+                    }
+                } else if !s.files.contains_key(p) {
+                    s.files.insert(p.clone(), d.before.clone());
+                    s.base.insert(p.clone(), d.before.clone());
+                }
+            }
+            if s != old {
+                self.save_state(id, &s)?;
+            }
+        }
+        Ok(())
     }
     pub fn journal(&self, plan: &Plan) -> Result<i64> {
         self.db

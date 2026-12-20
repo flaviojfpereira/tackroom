@@ -13,10 +13,15 @@ fn answer(s: &Store, cmd: &str, args: &Value) -> Result<Value, String> {
         "manage" => json!(s.manage(&request()?)?),
         "confirm" => json!(s.confirm(number("token") as u32)?),
         "revision" => json!(s.revision(&text("scope"), number("id"), &text("path"))?),
-        "choose_project" => {
-            let p = s.roots.home.join("code/shop");
-            s.remember(&p)?;
-            json!(p)
+        "choose_projects" => {
+            let mut picked = vec![];
+            for p in ["code/shop", "old/shop"].map(|p| s.roots.home.join(p)) {
+                if p.is_dir() {
+                    s.remember(&p)?;
+                    picked.push(p);
+                }
+            }
+            json!(picked)
         }
         _ => Value::Null,
     })

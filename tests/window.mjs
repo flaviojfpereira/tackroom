@@ -139,26 +139,133 @@ test('a skill is copied from the menu in two clicks', async (t) => {
 
 test('a project shows shared files, personal rules, and can leave the list', async (t) => {
   const { page, at } = await session(t, home, { 'code/shop/CLAUDE.md': 'code/shop/AGENTS.md' })
-  await page.getByRole('button', { name: 'Open project…' }).click()
+  await page.getByRole('button', { name: 'Add projects…' }).click()
   const claude = page.getByRole('region', { name: 'Claude Code' })
   await claude.getByRole('button', { name: /^AGENTS\.md/ }).waitFor()
   await claude.getByRole('button', { name: 'CLAUDE.md' }).waitFor()
-  await page.getByRole('button', { name: 'Remove shop from the list' }).click()
-  await page.getByRole('button', { name: 'Remove shop from the list' }).waitFor({ state: 'detached' })
+  const options = page.getByRole('button', { name: 'Options for shop' })
+  await options.click()
+  await page.getByRole('button', { name: 'Remove from this list' }).click()
+  await options.waitFor({ state: 'detached' })
   assert.ok(fs.existsSync(at('code/shop/AGENTS.md')))
 })
 
-test('profiles stay hidden until there is a second one', async (t) => {
+test('several projects are added at once, and equal names and lost folders are clear', async (t) => {
+  const { page, at } = await session(t, { ...home, 'old/shop/AGENTS.md': '# Old\n' })
+  const projects = page.getByRole('region', { name: 'Projects' })
+  await page.getByRole('button', { name: 'Add projects…' }).click()
+  await page.getByText('Added 2 projects').waitFor()
+  fs.rmSync(at('old'), { recursive: true })
+  await page.getByRole('button', { name: 'Look again' }).click()
+  await projects.getByRole('button', { name: 'shop Folder is gone' }).waitFor()
+  assert.ok(await projects.getByRole('button', { name: 'shop Folder is gone' }).isDisabled())
+  await projects.getByRole('button', { name: 'shop code' }).click()
+  await page.getByRole('region', { name: 'Codex' }).getByText('./AGENTS.md').waitFor()
+})
+
+test('a project snapshot sits under its project and shows what changed since', async (t) => {
   const { page, read } = await session(t)
-  assert.equal(await page.getByText('Profiles', { exact: true }).count(), 0)
-  await page.getByRole('button', { name: 'New profile…' }).click()
-  await page.getByRole('button', { name: 'Review' }).click()
-  await page.getByRole('button', { name: /Save Experimental/ }).click()
-  await page.getByText('Profiles', { exact: true }).waitFor()
-  await page.getByRole('button', { name: /^CLAUDE\.md/ }).click()
+  await page.getByRole('button', { name: 'Add projects…' }).click()
+  await page.getByRole('button', { name: 'Options for shop' }).click()
+  await page.getByRole('button', { name: 'Save a snapshot…' }).click()
+  await page.getByLabel('Name').press('Enter')
+  await page.getByText('is a saved copy').waitFor()
+  await page.getByRole('button', { name: 'No differences' }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Use this profile…' }).count(), 0)
+  assert.equal(read('code/shop/AGENTS.md'), home['code/shop/AGENTS.md'])
+})
+
+test('a new profile is made, loses a skill, is used, and Daily brings everything back', async (t) => {
+  const { page, read, at } = await session(t, home, {
+    '.agents/skills/tidy': '.claude/skills/tidy',
+  })
+  const there = () => [
+    fs.existsSync(at('.claude/skills/tidy/SKILL.md')),
+    fs.existsSync(at('.agents/skills/tidy/SKILL.md')),
+  ]
+  const personal = page.getByRole('region', { name: 'Personal' })
+  await personal.getByRole('button', { name: /Daily\s*In use/ }).waitFor()
+  await personal.getByRole('button', { name: 'New profile…' }).click()
+  await page.getByLabel('Name').fill('Focus')
+  await page.getByLabel('Name').press('Enter')
+  await page.getByText('Focus is not in use. Your tools follow Daily.').waitFor()
+
+  await page
+    .getByRole('navigation')
+    .getByRole('button', { name: /Skills/ })
+    .click()
+  await page.getByRole('switch', { name: 'tidy', checked: true }).click()
+  await page.getByRole('switch', { name: 'tidy', checked: false }).waitFor()
+  await page.getByRole('button', { name: '1 difference' }).waitFor()
+  assert.deepEqual(there(), [true, true])
+
+  await page
+    .getByRole('navigation')
+    .getByRole('button', { name: /Instructions/ })
+    .click()
+  await page.locator('.row .entry', { hasText: 'CLAUDE.md' }).click()
   await page.getByLabel('File text').fill('try this\n')
   await page.keyboard.press('Meta+Enter')
-  await page.getByRole('button', { name: /Save draft/ }).press('Enter')
-  await page.getByText('Saved in Experimental').waitFor()
+  await page.getByRole('button', { name: /Save in Focus/ }).press('Enter')
+  await page.getByRole('status').getByText('Saved in Focus').waitFor()
   assert.equal(read('.claude/CLAUDE.md'), home['.claude/CLAUDE.md'])
+
+  await page.getByRole('button', { name: 'Use this profile…' }).click()
+  await page.getByRole('dialog').getByText('Turns off tidy').waitFor()
+  await page.getByRole('dialog').getByText('Changes 1 file.').waitFor()
+  await page.getByRole('button', { name: /Use it/ }).press('Enter')
+  await page.getByText('Your tools now use Focus').waitFor()
+  await page.getByText('Switched to Focus').waitFor()
+  await page.getByText('Turned off tidy · only in Focus').waitFor()
+  assert.deepEqual(there(), [false, false])
+  assert.equal(read('.claude/CLAUDE.md'), 'try this\n')
+
+  await personal.getByRole('button', { name: 'Options for Daily' }).click()
+  await page.getByRole('button', { name: 'Use this profile…' }).click()
+  await page.getByRole('button', { name: /Use it/ }).press('Enter')
+  await page.getByText('Your tools now use Daily').waitFor()
+  assert.deepEqual(there(), [true, true])
+  assert.equal(read('.claude/CLAUDE.md'), home['.claude/CLAUDE.md'])
+})
+
+test('turning off a skill your tools use asks first, and Undo brings it back', async (t) => {
+  const { page, at } = await session(t)
+  const file = at('.claude/skills/tidy/SKILL.md')
+  await page
+    .getByRole('navigation')
+    .getByRole('button', { name: /Skills/ })
+    .click()
+  await page.getByRole('switch', { name: 'tidy' }).click()
+  await page.getByRole('dialog').getByText('Takes it away from Claude Code.').waitFor()
+  assert.ok(fs.existsSync(file))
+  await page.getByRole('button', { name: /^Turn off/ }).press('Enter')
+  await page.getByRole('status').getByText('Turned off tidy').waitFor()
+  assert.ok(!fs.existsSync(file))
+  await page.getByRole('status').getByRole('button', { name: 'Undo' }).click()
+  await page.getByText('Undone').waitFor()
+  assert.equal(fs.readFileSync(file, 'utf8'), home['.claude/skills/tidy/SKILL.md'])
+})
+
+test('a profile is renamed, archived and deleted from its own menu', async (t) => {
+  const { page } = await session(t)
+  const pick = async (who, what) => {
+    await page.getByRole('button', { name: 'Options for ' + who }).click()
+    await page.getByRole('button', { name: what }).click()
+  }
+  await page.getByRole('button', { name: 'New profile…' }).click()
+  await page.getByLabel('Name').fill('Daily')
+  await page.getByLabel('Name').press('Enter')
+  await page.getByText('There is already a Daily').waitFor()
+  await page.getByLabel('Name').fill('Trial')
+  await page.getByLabel('Name').press('Enter')
+  await pick('Trial', 'Rename…')
+  await page.getByLabel('Name').fill('Work')
+  await page.getByLabel('Name').press('Enter')
+  await pick('Work', 'Archive')
+  await page.getByText('is not in use').waitFor({ state: 'detached' })
+  await page.getByText('Archived').click()
+  await pick('Work', 'Delete…')
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click()
+  await page.getByText('Archived').waitFor({ state: 'detached' })
+  await page.getByRole('button', { name: /Daily\s*In use/ }).waitFor()
 })
