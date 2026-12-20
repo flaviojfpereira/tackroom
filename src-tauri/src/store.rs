@@ -1,4 +1,4 @@
-use crate::discovery::{Inventory, MAX_BYTES, Roots, metadata};
+use crate::discovery::{Inventory, MAX_BYTES, Roots, metadata, modular};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,10 +20,20 @@ pub struct Store {
 pub struct Snapshot {
     pub workspace: Workspace,
     pub inventory: Inventory,
+    /// Personal files that also apply inside the open project.
+    pub personal: Vec<Personal>,
     pub home: PathBuf,
     pub recent: Vec<String>,
     pub history: Vec<Revision>,
     pub shortcut: bool,
+}
+
+#[derive(Serialize)]
+pub struct Personal {
+    path: PathBuf,
+    name: String,
+    kind: &'static str,
+    readers: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -188,6 +198,22 @@ impl Store {
     }
     pub fn view(&self, scope: &str, profile: i64) -> Result<Snapshot, String> {
         let mut inventory = self.discover(scope)?;
+        let personal = if scope.is_empty() {
+            vec![]
+        } else {
+            self.roots
+                .scan(None)
+                .files
+                .into_iter()
+                .filter(|(_, i)| i.text.is_some())
+                .map(|(path, i)| Personal {
+                    path,
+                    name: i.name,
+                    kind: i.kind,
+                    readers: i.readers,
+                })
+                .collect()
+        };
         let workspace = self.workspace(scope, profile, &mut inventory)?;
         let key = workspace.history_key(scope);
         let scope = key.as_str();
@@ -203,7 +229,7 @@ impl Store {
         for item in inventory
             .files
             .values()
-            .filter(|i| !i.locked && workspace.recovery.is_none())
+            .filter(|i| i.locked.is_none() && workspace.recovery.is_none())
         {
             self.observe(scope, location(&item.path)?, &item.text, false)?;
         }
@@ -237,6 +263,7 @@ impl Store {
         Ok(Snapshot {
             workspace,
             inventory,
+            personal,
             home: self.roots.home.clone(),
             recent,
             history,
@@ -264,7 +291,7 @@ impl Store {
             ..Default::default()
         };
         let preview = self.preview(req)?;
-        self.confirm(preview.token)
+        self.confirm(preview.token).map(|_| ())
     }
     pub fn validate(
         &self,
@@ -294,9 +321,12 @@ impl Store {
                 if self.revision(scope, id, name)? != edit.after {
                     return Err("Revision does not match preview".into());
                 }
+                if edit.after.is_none() && item.is_some_and(|f| f.kind == "skill") {
+                    return Err("Delete a skill in Finder, so its other files go too".into());
+                }
             } else {
-                if item.is_none_or(|f| f.locked) && !style {
-                    return Err(format!("Unsupported destination · {name}"));
+                if item.is_none_or(|f| f.locked.is_some()) && !style {
+                    return Err(format!("Read-only here · {name}"));
                 }
                 let text = edit
                     .after
@@ -305,11 +335,10 @@ impl Store {
                 if text.trim().is_empty() {
                     return Err("Enter some text before saving".into());
                 }
-                let modular = item.is_some_and(|f| f.readers.contains(&"Antigravity"))
-                    && path.parent().is_some_and(|p| p.ends_with("rules"));
-                if (style || modular)
-                    && let (_, _, Some(problem)) =
-                        metadata(text, if style { "style" } else { "instruction" }, modular)
+                let kind = item.map_or("style", |f| f.kind);
+                let modular = modular(path, &inventory.readers(path));
+                if (kind != "instruction" || modular)
+                    && let (_, _, Some(problem)) = metadata(text, kind, modular)
                 {
                     return Err(problem);
                 }

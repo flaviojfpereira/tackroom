@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     path::{Path, PathBuf},
 };
@@ -10,6 +10,7 @@ const CLAUDE: &str = "Claude Code";
 const CODEX: &str = "Codex";
 const ANTI: &str = "Antigravity";
 const COPILOT: &str = "Copilot";
+const ELSEWHERE: &str = "It lives outside the folders shown here. Change it in its own place.";
 
 #[derive(Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct Roots {
@@ -25,20 +26,34 @@ pub struct Inventory {
     pub destinations: BTreeMap<&'static str, PathBuf>,
     pub styles: PathBuf,
     pub alerts: Vec<String>,
+    pub active_style: Option<String>,
+    /// Every file and folder a tool looks at, also when nothing is there yet.
+    #[serde(skip)]
+    places: BTreeMap<PathBuf, Vec<&'static str>>,
+    #[serde(skip)]
+    editable: Vec<PathBuf>,
 }
 
 #[derive(Serialize)]
 pub struct Item {
     pub path: PathBuf,
     pub aliases: Vec<PathBuf>,
+    pub imported_by: Vec<PathBuf>,
     pub readers: Vec<&'static str>,
     pub kind: &'static str,
     pub name: String,
     pub description: String,
     pub text: Option<String>,
     pub warning: Option<String>,
-    pub locked: bool,
+    /// Why the file can only be read here.
+    pub locked: Option<&'static str>,
     pub modified: u64,
+}
+impl Item {
+    /// Profiles take text files on their own, and skills only when someone picks them.
+    pub fn in_profiles(&self) -> bool {
+        self.locked.is_none() && self.kind != "skill"
+    }
 }
 
 pub fn read(path: &Path) -> Result<Option<String>, String> {
@@ -109,7 +124,109 @@ pub fn metadata(text: &str, kind: &str, modular_rule: bool) -> (String, String, 
     }
 }
 
+/// The `@path` imports Claude Code follows, skipping code spans and fenced blocks.
+fn imports(text: &str) -> Vec<String> {
+    let mut found = vec![];
+    let mut fence = None;
+    for line in text.lines() {
+        let mark = ["```", "~~~"]
+            .into_iter()
+            .find(|m| line.trim_start().starts_with(m));
+        if mark.is_some() && (fence.is_none() || fence == mark) {
+            fence = if fence.is_none() { mark } else { None };
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        let pieces: Vec<_> = line.split('`').collect();
+        for (i, piece) in pieces.iter().enumerate() {
+            if i % 2 == 1 && i + 1 < pieces.len() {
+                continue;
+            }
+            for (at, _) in piece.match_indices('@') {
+                let starts = if at == 0 {
+                    i == 0
+                } else {
+                    piece[..at].ends_with(char::is_whitespace)
+                };
+                if !starts {
+                    continue;
+                }
+                let mut path = String::new();
+                let mut chars = piece[at + 1..].chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '\\' && chars.next_if_eq(&' ').is_some() {
+                        path.push(' ');
+                    } else if c.is_whitespace() {
+                        break;
+                    } else {
+                        path.push(c);
+                    }
+                }
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+fn describe(
+    path: &Path,
+    kind: &'static str,
+    readers: &[&'static str],
+    text: Option<String>,
+) -> Item {
+    let (mut name, description, warning) = metadata(
+        text.as_deref().unwrap_or_default(),
+        kind,
+        modular(path, readers),
+    );
+    if name.is_empty() {
+        let file = match kind {
+            "skill" => path.parent().and_then(Path::file_name),
+            "style" => path.file_stem(),
+            _ => path.file_name(),
+        };
+        name = file.unwrap_or_default().to_string_lossy().into_owned();
+    }
+    let modified = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|d| d.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    Item {
+        path: path.into(),
+        aliases: vec![],
+        imported_by: vec![],
+        readers: readers.to_vec(),
+        kind,
+        name,
+        description,
+        text,
+        warning,
+        locked: None,
+        modified,
+    }
+}
+
+/// Antigravity rules need a header that says when they apply.
+pub fn modular(path: &Path, readers: &[&str]) -> bool {
+    readers.contains(&ANTI) && path.parent().is_some_and(|p| p.ends_with("rules"))
+}
+
 impl Inventory {
+    /// The one answer to "who reads this path", also for files that do not exist yet.
+    pub fn readers(&self, path: &Path) -> Vec<&'static str> {
+        self.files
+            .get(path)
+            .or_else(|| self.files.get(&path.join("SKILL.md")))
+            .map(|item| &item.readers)
+            .or_else(|| path.ancestors().find_map(|p| self.places.get(p)))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn add(
         &mut self,
         path: PathBuf,
@@ -117,19 +234,20 @@ impl Inventory {
         readers: &[&'static str],
         destination: Option<&'static str>,
     ) {
-        if let Some(id) = destination {
-            self.destinations.insert(id, path.clone());
-        }
-        if !path.exists() && !path.is_symlink() && destination.is_none() {
-            return;
-        }
+        self.places.insert(path.clone(), readers.to_vec());
         let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if resolved != path && kind != "skill" {
-            self.alerts.push(format!(
-                "Linked instructions or styles are read-protected · {}",
-                path.display()
-            ));
-            return;
+        if let Some(id) = destination {
+            self.destinations.insert(id, resolved.clone());
+        }
+        if !path.exists() {
+            if path.is_symlink() {
+                self.alerts
+                    .push(format!("Broken link · {}", path.display()));
+                return;
+            }
+            if destination.is_none() {
+                return;
+            }
         }
         self.routes.insert(path.clone(), readers.to_vec());
         if let Some(existing) = self.files.get_mut(&resolved) {
@@ -138,7 +256,12 @@ impl Inventory {
                     existing.readers.push(id);
                 }
             }
-            if existing.path != path && !existing.aliases.contains(&path) {
+            if path == resolved && existing.path != path {
+                existing
+                    .aliases
+                    .push(std::mem::replace(&mut existing.path, path));
+                existing.locked = None;
+            } else if existing.path != path && !existing.aliases.contains(&path) {
                 existing.aliases.push(path);
             }
             return;
@@ -150,46 +273,96 @@ impl Inventory {
                 return;
             }
         };
-        let (mut name, description, mut warning) = metadata(
-            text.as_deref().unwrap_or_default(),
-            kind,
-            readers.contains(&ANTI) && path.parent().is_some_and(|p| p.ends_with("rules")),
-        );
-        if kind == "skill" && warning.is_none() {
-            warning = crate::transfer::missing(text.as_deref().unwrap_or_default(), |rel| {
-                resolved.parent().is_some_and(|p| p.join(rel).is_file())
-            });
+        let mut item = describe(&path, kind, readers, text);
+        if kind == "skill" && item.warning.is_none() {
+            item.warning =
+                crate::transfer::missing(item.text.as_deref().unwrap_or_default(), |rel| {
+                    resolved.parent().is_some_and(|p| p.join(rel).is_file())
+                });
         }
-        if name.is_empty() {
-            let file = if kind == "skill" {
-                path.parent().and_then(Path::file_name)
-            } else if kind == "style" {
-                path.file_stem()
+        if path != resolved {
+            if kind != "skill" && self.editable.iter().any(|root| resolved.starts_with(root)) {
+                item.path = resolved.clone();
+                item.aliases.push(path);
             } else {
-                path.file_name()
-            };
-            name = file.unwrap_or_default().to_string_lossy().into_owned();
+                item.locked = Some(ELSEWHERE);
+            }
         }
-        let modified = fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|d| d.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        self.files.insert(
-            resolved,
-            Item {
-                path,
-                aliases: vec![],
-                readers: readers.to_vec(),
-                kind,
-                name,
-                description,
-                text,
-                warning,
-                locked: kind == "skill",
-                modified,
-            },
-        );
+        self.files.insert(resolved, item);
+    }
+
+    /// Claude Code also reads what its files import, up to four files deep.
+    fn follow_imports(&mut self, home: &Path) {
+        let mut queue: VecDeque<_> = self
+            .files
+            .iter()
+            .filter(|(_, i)| i.kind == "instruction" && i.readers.contains(&CLAUDE))
+            .map(|(p, _)| (p.clone(), 0))
+            .collect();
+        while let Some((from, depth)) = queue.pop_front() {
+            let Some(item) = self.files.get(&from).filter(|_| depth < 4) else {
+                continue;
+            };
+            let folders: Vec<_> = item
+                .aliases
+                .iter()
+                .chain([&item.path, &from])
+                .filter_map(|p| p.parent())
+                .collect();
+            let locate = |raw: &str| {
+                raw.strip_prefix("~/")
+                    .map(|rel| home.join(rel))
+                    .into_iter()
+                    .chain(folders.iter().map(|dir| dir.join(raw)))
+                    .find(|p| p.is_file())
+            };
+            let mut targets = vec![];
+            let mut lost = vec![];
+            for raw in imports(item.text.as_deref().unwrap_or_default()) {
+                let plain = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
+                match locate(&raw).or_else(|| locate(plain)) {
+                    Some(p) => targets.extend(p.canonicalize()),
+                    None if plain.ends_with(".md") || plain.ends_with(".txt") => {
+                        lost.push(plain.to_owned())
+                    }
+                    None => (),
+                }
+            }
+            if !lost.is_empty() {
+                self.files
+                    .get_mut(&from)
+                    .unwrap()
+                    .warning
+                    .get_or_insert(format!(
+                        "Imports {}, but there is no such file",
+                        lost.join(" and ")
+                    ));
+            }
+            for target in targets {
+                if target == from {
+                    continue;
+                }
+                if !self.files.contains_key(&target) {
+                    let Ok(text) = read(&target) else { continue };
+                    let mut item = describe(&target, "instruction", &[], text);
+                    if target.extension().is_none_or(|e| e != "md")
+                        || !self.editable.iter().any(|root| target.starts_with(root))
+                    {
+                        item.locked = Some(ELSEWHERE);
+                    }
+                    self.files.insert(target.clone(), item);
+                }
+                let item = self.files.get_mut(&target).unwrap();
+                if item.imported_by.contains(&from) {
+                    continue;
+                }
+                item.imported_by.push(from.clone());
+                if !item.readers.contains(&CLAUDE) {
+                    item.readers.push(CLAUDE);
+                }
+                queue.push_back((target, depth + 1));
+            }
+        }
     }
 
     fn folder(
@@ -200,14 +373,8 @@ impl Inventory {
         depth: usize,
         project: Option<&Path>,
     ) {
+        self.places.insert(dir.clone(), readers.to_vec());
         if !dir.exists() && !dir.is_symlink() {
-            return;
-        }
-        if !dir.canonicalize().is_ok_and(|p| p == dir) {
-            self.alerts.push(format!(
-                "Skipped linked or unavailable folder · {}",
-                dir.display()
-            ));
             return;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -223,7 +390,7 @@ impl Inventory {
                 let file = path.join("SKILL.md");
                 if path.is_symlink() && !path.exists() {
                     self.alerts
-                        .push(format!("Broken skill link · {}", path.display()));
+                        .push(format!("Broken link · {}", path.display()));
                     continue;
                 }
                 if !file.exists() {
@@ -233,8 +400,10 @@ impl Inventory {
                     || project
                         .is_some_and(|root| !file.canonicalize().is_ok_and(|p| p.starts_with(root)))
                 {
-                    self.alerts
-                        .push(format!("Check skill link · {}", file.display()));
+                    self.alerts.push(format!(
+                        "Skipped a skill that links out of this folder · {}",
+                        file.display()
+                    ));
                     continue;
                 }
                 self.add(file, kind, readers, None);
@@ -251,11 +420,10 @@ impl Inventory {
     fn codex(&mut self, dir: &Path, active: bool, extra: &[&'static str]) {
         let base = dir.join("AGENTS.md");
         let alt = dir.join("AGENTS.override.md");
-        let overridden = !alt.is_symlink()
-            && read(&alt)
-                .ok()
-                .flatten()
-                .is_some_and(|s| !s.trim().is_empty());
+        let overridden = read(&alt)
+            .ok()
+            .flatten()
+            .is_some_and(|s| !s.trim().is_empty());
         self.add(
             alt,
             "instruction",
@@ -272,6 +440,7 @@ impl Inventory {
             &readers,
             (active && !overridden).then_some(CODEX),
         );
+        let base = base.canonicalize().unwrap_or(base);
         if overridden && let Some(file) = self.files.get_mut(&base) {
             file.warning = Some("Codex reads AGENTS.override.md instead in this folder".into());
         }
@@ -290,6 +459,7 @@ impl Roots {
                 .ancestors()
                 .take_while(|p| p.starts_with(root))
                 .collect();
+            inv.editable = vec![root.into()];
             let claude_native = ancestors.iter().any(|d| {
                 ["CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md"]
                     .iter()
@@ -325,7 +495,9 @@ impl Roots {
                     (here && hidden).then_some(CLAUDE),
                 );
                 if here && fallback {
-                    inv.destinations.insert(CLAUDE, d.join("AGENTS.md"));
+                    let shared = d.join("AGENTS.md");
+                    inv.destinations
+                        .insert(CLAUDE, shared.canonicalize().unwrap_or(shared));
                 }
                 inv.add(d.join("CLAUDE.local.md"), "instruction", &[CLAUDE], None);
                 let mut gemini = vec![ANTI];
@@ -386,6 +558,7 @@ impl Roots {
             }
             inv.styles = dir.join(".claude/output-styles");
         } else {
+            inv.editable = vec![self.home.clone(), self.claude.clone(), self.codex.clone()];
             let g = self.home.join(".gemini");
             let cop = self.home.join(".copilot");
             inv.codex(&self.codex, true, &[]);
@@ -424,6 +597,17 @@ impl Roots {
                 inv.folder(g.join(folder), "skill", &[ANTI], 0, None);
             }
         }
+        inv.follow_imports(&self.home);
+        inv.active_style = project
+            .iter()
+            .flat_map(|dir| {
+                ["settings.local.json", "settings.json"].map(|f| dir.join(".claude").join(f))
+            })
+            .chain([self.claude.join("settings.json")])
+            .find_map(|p| {
+                let settings: serde_json::Value = serde_json::from_str(&read(&p).ok()??).ok()?;
+                Some(settings.get("outputStyle")?.as_str()?.to_owned())
+            });
         let mut names = BTreeMap::new();
         for (path, item) in &inv.files {
             if item.kind == "skill" {

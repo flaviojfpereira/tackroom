@@ -1,29 +1,55 @@
 use crate::{
     bundle::{Image, replace, space},
-    discovery::{Inventory, Item, Roots, metadata},
+    discovery::{Inventory, Item, Roots, metadata, modular},
     store::{Edit, Store, check_parents, error, location},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
 };
 type Result<T> = std::result::Result<T, String>;
 type Files = BTreeMap<PathBuf, Image>;
-const AGENTS: [&str; 4] = ["Claude Code", "Codex", "Antigravity", "Copilot"];
 
 pub fn migrate(db: &Connection) -> Result<()> {
     let version: i64 = db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(error)?;
-    if version == 2 {
-        return Ok(());
+    match version {
+        0 => create(db)?,
+        2 => (),
+        3 => return Ok(()),
+        _ => return Err("This data was saved by a newer Tackroom. Update the app.".into()),
     }
-    if version != 0 {
-        return Err("Unsupported Relay database version".into());
+    let tx = db.unchecked_transaction().map_err(error)?;
+    tx.execute_batch(
+        "ALTER TABLE operations ADD COLUMN detail TEXT DEFAULT '';
+         ALTER TABLE operations ADD COLUMN marks BLOB;
+         PRAGMA user_version=3;",
+    )
+    .map_err(error)?;
+    let saved: Vec<(i64, Vec<u8>)> = tx
+        .prepare("SELECT id,body FROM operations")
+        .map_err(error)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(error)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(error)?;
+    for (id, body) in saved {
+        if let Ok(plan) = decode::<Plan>(&body) {
+            tx.execute(
+                "UPDATE operations SET label=?,detail=?,marks=? WHERE id=?",
+                params![plan.label(), plan.detail(), encode(&plan.marks())?, id],
+            )
+            .map_err(error)?;
+        }
     }
+    tx.commit().map_err(error)
+}
+fn create(db: &Connection) -> Result<()> {
     if let Some(path) = db.path().filter(|s| !s.is_empty())
         && db.table_exists(None, "revisions").map_err(error)?
     {
@@ -113,10 +139,27 @@ pub struct Profile {
     parent: Option<i64>,
 }
 #[derive(Serialize)]
-struct Group {
-    id: i64,
-    label: String,
-    time: i64,
+pub struct Group {
+    pub id: i64,
+    pub label: String,
+    pub detail: String,
+    pub time: i64,
+    /// The files still hold what this save wrote, so taking it back is safe.
+    pub undo: bool,
+}
+#[derive(Serialize, Deserialize)]
+struct Marks {
+    from: i64,
+    to: i64,
+    draft: i64,
+    after: BTreeMap<PathBuf, u64>,
+}
+// shortcut: this hash can change with a new Rust release, then older saves lose their Undo button;
+// store a fixed hash if that starts to matter.
+fn mark(img: &Image) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    img.hash(&mut hasher);
+    hasher.finish()
 }
 #[derive(Serialize)]
 pub struct Workspace {
@@ -127,7 +170,7 @@ pub struct Workspace {
     pub generation: i64,
     pub changes: Vec<Change>,
     pub recovery: Option<String>,
-    groups: Vec<Group>,
+    pub groups: Vec<Group>,
     storage: i64,
     active_name: String,
 }
@@ -175,12 +218,82 @@ pub struct Plan {
     pub changes: BTreeMap<PathBuf, Delta>,
     pub notes: Vec<String>,
     #[serde(skip)]
+    pub blocks: Vec<String>,
+    #[serde(skip)]
     pub sources: Files,
     #[serde(skip)]
     profile: Option<State>,
     #[serde(skip)]
     routes: BTreeMap<PathBuf, Vec<String>>,
     name: String,
+}
+impl Plan {
+    fn label(&self) -> String {
+        let names: Vec<_> = self
+            .changes
+            .keys()
+            .map(|p| {
+                if p.ends_with("SKILL.md") {
+                    p.parent().unwrap_or(p)
+                } else {
+                    p
+                }
+            })
+            .map(|p| p.file_name().unwrap_or_default().to_string_lossy())
+            .collect();
+        let what = match self.kind.as_str() {
+            "restore" => "Restored ",
+            "undo" => "Undid ",
+            "copy" => "Copied ",
+            "switch" => "Switched profile · ",
+            "import" => "Updated from the live files · ",
+            "promote" => "Copied from a profile · ",
+            _ => "",
+        };
+        let more = names.len().saturating_sub(3);
+        format!(
+            "{what}{}{}{}",
+            names[..names.len() - more].join(", "),
+            if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            },
+            if self.draft != 0 { " · draft" } else { "" }
+        )
+    }
+    fn detail(&self) -> String {
+        self.changes
+            .values()
+            .find_map(|d| {
+                let (old, new) = (
+                    d.before.text().unwrap_or_default(),
+                    d.after.text().unwrap_or_default(),
+                );
+                let differs = |from: &str, to: &str| {
+                    let known: HashSet<_> = to.lines().collect();
+                    from.lines()
+                        .find(|l| l.contains(char::is_alphanumeric) && !known.contains(l))
+                        .map(|l| l.trim().chars().take(120).collect::<String>())
+                };
+                differs(new, old)
+                    .map(|l| format!("+ {l}"))
+                    .or_else(|| differs(old, new).map(|l| format!("− {l}")))
+            })
+            .unwrap_or_default()
+    }
+    fn marks(&self) -> Marks {
+        Marks {
+            from: self.from,
+            to: self.to,
+            draft: self.draft,
+            after: self
+                .changes
+                .iter()
+                .map(|(p, d)| (p.clone(), mark(&d.after)))
+                .collect(),
+        }
+    }
 }
 pub struct Pending {
     token: u32,
@@ -258,6 +371,7 @@ pub struct Preview {
     pub token: u32,
     pub changes: Vec<Change>,
     pub notes: Vec<String>,
+    pub blocks: Vec<String>,
     pub draft: i64,
     pub blocked: bool,
 }
@@ -269,8 +383,11 @@ fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
     serde_json::from_slice(data).map_err(error)
 }
 
+fn is_skill(p: &Path) -> bool {
+    p.parent().is_some_and(|d| d.ends_with("skills")) && p.extension().is_none_or(|e| e != "md")
+}
 fn managed(p: &Path) -> Result<Image> {
-    let skill = p.parent().is_some_and(|d| d.ends_with("skills"));
+    let skill = is_skill(p);
     check_parents(p)?;
     let img = Image::load(p)?;
     match &img {
@@ -282,7 +399,7 @@ fn managed(p: &Path) -> Result<Image> {
         Image::Folder(_, _) if skill && img.text().is_some() => (),
         _ => {
             return Err(format!(
-                "Managed destination changed type or is unreadable · {}",
+                "Not a readable text file or skill folder · {}",
                 p.display()
             ));
         }
@@ -290,46 +407,11 @@ fn managed(p: &Path) -> Result<Image> {
     Ok(img)
 }
 fn readers(inv: &Inventory, p: &Path) -> Vec<String> {
-    if p.parent() == Some(&inv.styles) {
-        return vec![AGENTS[0].into()];
-    }
-    if let Some(item) = inv
-        .files
-        .get(p)
-        .or_else(|| inv.files.get(&p.join("SKILL.md")))
-    {
-        return item.readers.iter().map(|s| s.to_string()).collect();
-    }
-    let dir = p.parent().unwrap_or(p);
-    if dir == inv.styles.parent().unwrap_or(&inv.styles).join("skills")
-        && inv.styles.ends_with(".claude/output-styles")
-        && inv
-            .destinations
-            .values()
-            .any(|d| d.ends_with(".github/copilot-instructions.md"))
-    {
-        return vec![AGENTS[0].into(), AGENTS[3].into()];
-    }
-    if dir.ends_with(".agents/skills") {
-        return AGENTS[1..].iter().map(|s| s.to_string()).collect();
-    }
-    let n = if dir.ends_with(".copilot/skills")
-        || dir.ends_with(".github/skills")
-        || dir.ends_with(".copilot/instructions")
-    {
-        3
-    } else if dir.ends_with("config/skills") || dir.ends_with("config/rules") {
-        2
-    } else if p.ends_with("AGENTS.md") || p.ends_with("AGENTS.override.md") {
-        1
-    } else {
-        0
-    };
-    vec![AGENTS[n].into()]
+    inv.readers(p).iter().map(|s| s.to_string()).collect()
 }
 fn overlay(inv: &mut Inventory, state: &State) {
     for (path, img) in &state.files {
-        let skill = path.parent().is_some_and(|dir| dir.ends_with("skills"));
+        let skill = is_skill(path);
         let p = if skill {
             path.join("SKILL.md")
         } else {
@@ -347,11 +429,11 @@ fn overlay(inv: &mut Inventory, state: &State) {
             "instruction"
         };
         let text = img.text().map(String::from);
-        let (mut name, description, warning) = metadata(
+        let roles = inv.readers(path);
+        let (mut name, description, mut warning) = metadata(
             text.as_deref().unwrap_or_default(),
             kind,
-            path.ends_with("config/rules")
-                || path.parent().is_some_and(|d| d.ends_with("config/rules")),
+            modular(path, &roles),
         );
         if name.is_empty() {
             name = path
@@ -360,36 +442,39 @@ fn overlay(inv: &mut Inventory, state: &State) {
                 .to_string_lossy()
                 .into_owned();
         }
-        let ids = if state.roots.codex.join("skills") == path.parent().unwrap_or(path) {
-            vec![AGENTS[1].into()]
-        } else {
-            readers(inv, path)
-        };
-        let roles = AGENTS
-            .into_iter()
-            .filter(|r| ids.iter().any(|s| s == r))
-            .collect::<Vec<_>>();
+        let (mut aliases, mut imported_by) = Default::default();
+        if let Some(live) = inv.files.remove(&p) {
+            (aliases, imported_by) = (live.aliases, live.imported_by);
+            if live.text == text {
+                warning = live.warning;
+            }
+        }
         inv.routes.insert(p.clone(), roles.clone());
         inv.files.insert(
             p.clone(),
             Item {
                 path: p,
-                aliases: vec![],
+                aliases,
+                imported_by,
                 readers: roles,
                 kind,
                 name,
                 description,
                 text,
                 warning,
-                locked: skill,
+                locked: None,
                 modified: 0,
             },
         );
     }
     for (p, item) in &mut inv.files {
-        if !item.locked && !state.files.contains_key(p) {
-            item.locked = true;
-            item.warning = Some("Outside this snapshot · promote from disk to include".into());
+        let key = if item.kind == "skill" {
+            p.parent().unwrap_or(p)
+        } else {
+            p
+        };
+        if item.locked.is_none() && !state.files.contains_key(key) {
+            item.locked = Some("It is not part of this profile.");
         }
     }
 }
@@ -449,7 +534,13 @@ impl Store {
         if draft {
             let state = self.state(scope, selected)?;
             for (p, after) in &state.files {
-                let before = managed(p)?;
+                let before = match managed(p) {
+                    Ok(image) => image,
+                    Err(e) => {
+                        inv.alerts.push(e);
+                        continue;
+                    }
+                };
                 if before != *after {
                     changes.push(
                         Delta {
@@ -482,22 +573,7 @@ impl Store {
             .map_err(error)?
             .collect::<std::result::Result<_, _>>()
             .map_err(error)?;
-        let groups = self
-            .db
-            .prepare(
-                "SELECT id,label,time FROM operations WHERE scope=? AND done=1 ORDER BY id DESC",
-            )
-            .map_err(error)?
-            .query_map([scope], |r| {
-                Ok(Group {
-                    id: r.get(0)?,
-                    label: r.get(1)?,
-                    time: r.get(2)?,
-                })
-            })
-            .map_err(error)?
-            .collect::<std::result::Result<_, _>>()
-            .map_err(error)?;
+        let groups = self.groups(scope, active, if draft { selected } else { 0 })?;
         let storage = self
             .db
             .query_row(
@@ -531,11 +607,71 @@ impl Store {
             }),
         })
     }
+    fn groups(&self, scope: &str, active: i64, draft: i64) -> Result<Vec<Group>> {
+        let rows: Vec<(Group, Option<Vec<u8>>)> = self
+            .db
+            .prepare(
+                "SELECT id,label,detail,time,marks FROM operations WHERE scope=? AND done=1 ORDER BY id DESC LIMIT 50",
+            )
+            .map_err(error)?
+            .query_map([scope], |r| {
+                Ok((
+                    Group {
+                        id: r.get(0)?,
+                        label: r.get(1)?,
+                        detail: r.get(2)?,
+                        time: r.get(3)?,
+                        undo: false,
+                    },
+                    r.get(4)?,
+                ))
+            })
+            .map_err(error)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(error)?;
+        let state = if draft != 0 {
+            Some(self.state(scope, draft)?)
+        } else {
+            None
+        };
+        let mut now = BTreeMap::new();
+        Ok(rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (mut group, marks))| {
+                group.undo = marks
+                    .and_then(|m| decode::<Marks>(&m).ok())
+                    .filter(|m| m.to == active && m.draft == draft && (m.from == m.to || i == 0))
+                    .is_some_and(|m| {
+                        m.after.into_iter().all(|(p, after)| {
+                            *now.entry(p).or_insert_with_key(|p| match &state {
+                                Some(s) => Some(mark(s.files.get(p).unwrap_or(&Image::Missing))),
+                                None => Image::load(p).ok().map(|img| mark(&img)),
+                            }) == Some(after)
+                        })
+                    });
+                group
+            })
+            .collect())
+    }
     pub fn manage(&self, req: &Request) -> Result<()> {
         if req.kind == "retry" || req.kind == "keep external" {
             return self.recover(req.kind == "keep external");
         }
         self.guard(req)?;
+        if req.kind == "clear history" {
+            return self
+                .db
+                .execute_batch("BEGIN IMMEDIATE; DELETE FROM revisions; DELETE FROM operations; COMMIT; VACUUM;")
+                .map_err(error);
+        }
+        if req.kind == "forget" {
+            let path = location(req.paths.first().ok_or("Choose a project")?)?;
+            self.db
+                .execute("DELETE FROM projects WHERE path=?", [path])
+                .map_err(error)?;
+            return Ok(());
+        }
         let name = req.name.trim();
         if req.kind == "rename" && (name.is_empty() || name.len() > 80) {
             return Err("Choose a short profile name".into());
@@ -598,6 +734,7 @@ impl Store {
             changes: BTreeMap::new(),
             sources: Files::new(),
             notes: vec![],
+            blocks: vec![],
             profile: None,
             name: r.name.trim().to_owned(),
             routes: inv
@@ -620,9 +757,9 @@ impl Store {
                 let mut files = state.as_ref().map(|s| s.files.clone()).unwrap_or_default();
                 if state.is_none() {
                     for (p, item) in &inv.files {
-                        if !item.locked {
+                        if item.in_profiles() {
                             if let Err(e) = check_parents(p) {
-                                plan.notes.push(format!("Excluded · {e}"));
+                                plan.notes.push(format!("Left out · {e}"));
                                 continue;
                             }
                             files.insert(p.clone(), managed(p)?);
@@ -633,7 +770,7 @@ impl Store {
                     let item = inv.files.get(p).ok_or("Unknown skill")?;
                     if item.kind != "skill" || item.path != *p || !item.aliases.is_empty() {
                         return Err(format!(
-                            "Shared or external skill excluded · {}",
+                            "Shared skills can't go into a profile · {}",
                             p.display()
                         ));
                     }
@@ -671,7 +808,7 @@ impl Store {
                     base: files.clone(),
                     files,
                 });
-                plan.notes.push("Local snapshot only. Credentials, settings, hooks, caches and unselected skills are excluded. Local storage is not encrypted.".into());
+                plan.notes.push("Stays on this Mac, not encrypted. Settings, passwords and hooks are never included.".into());
             }
             "edit" | "restore" => {
                 let key = if draft == 0 {
@@ -690,25 +827,29 @@ impl Store {
                     self.validate(&key, &inv, &r.edits)?;
                 }
                 for edit in &r.edits {
-                    let p = &edit.path;
+                    // A profile keeps a skill as its whole folder.
+                    let folder =
+                        draft != 0 && inv.files.get(&edit.path).is_some_and(|i| i.kind == "skill");
+                    let p = if folder {
+                        edit.path.parent().ok_or("Missing skill directory")?
+                    } else {
+                        &edit.path
+                    };
                     let before = current(p)?;
                     if before.text() != edit.before.as_deref()
-                        || !matches!(before, Image::File(..) | Image::Missing)
+                        || matches!(before, Image::Link(_))
+                        || folder != matches!(before, Image::Folder(..))
                     {
                         return Err(format!("Changed since opening · {}", p.display()));
                     }
-                    let mode = if let Image::File(_, m) = &before {
-                        *m
-                    } else {
-                        0o600
-                    };
-                    let after = edit.after.as_ref().map_or(Image::Missing, |text| {
-                        Image::File(text.as_bytes().to_vec(), mode)
-                    });
+                    let after = edit
+                        .after
+                        .as_ref()
+                        .map_or(Image::Missing, |text| before.with_text(text));
                     if plan
                         .changes
                         .insert(
-                            p.clone(),
+                            p.into(),
                             Delta {
                                 before,
                                 after,
@@ -828,7 +969,12 @@ impl Store {
                     .files
                     .keys()
                     .chain(plan.changes.keys())
-                    .chain(inv.files.iter().filter(|(_, v)| !v.locked).map(|(p, _)| p))
+                    .chain(
+                        inv.files
+                            .iter()
+                            .filter(|(_, v)| v.in_profiles())
+                            .map(|(p, _)| p),
+                    )
                     .cloned()
                     .collect::<Vec<_>>()
                 {
@@ -895,19 +1041,21 @@ impl Store {
         let plan = self.build(&req)?;
         let changes: Vec<_> = plan.changes.iter().map(|(p, d)| d.view(p)).collect();
         let blocked = (!req.replace && changes.iter().any(|c| c.conflict))
-            || plan.notes.iter().any(|n| n.starts_with("Blocked"))
+            || !plan.blocks.is_empty()
             || (changes.is_empty() && plan.from == plan.to && req.kind != "duplicate");
         let preview = Preview {
             token,
             changes,
             notes: plan.notes.clone(),
+            blocks: plan.blocks.clone(),
             draft: plan.draft,
             blocked,
         };
         self.pending.replace(Some(Pending { token, req, plan }));
         Ok(preview)
     }
-    pub fn confirm(&self, token: u32) -> Result<()> {
+    /// Returns the save to undo, or 0 when nothing in a file or draft changed.
+    pub fn confirm(&self, token: u32) -> Result<i64> {
         let pending = self
             .pending
             .take()
@@ -915,7 +1063,7 @@ impl Store {
             .ok_or("Preview expired. Review again.")?;
         let plan = self.build(&pending.req)?;
         if plan != pending.plan
-            || plan.notes.iter().any(|n| n.starts_with("Blocked"))
+            || !plan.blocks.is_empty()
             || (!pending.req.replace && plan.changes.iter().any(|(p, d)| d.view(p).conflict))
         {
             return Err("Preview changed or unresolved. Review again.".into());
@@ -941,7 +1089,7 @@ impl Store {
             .map_err(error)?;
             tx.execute("UPDATE workspace SET generation=generation+1", [])
                 .map_err(error)?;
-            return tx.commit().map_err(error);
+            return tx.commit().map(|_| 0).map_err(error);
         }
         if plan.changes.is_empty() && plan.from == plan.to {
             return Err("No changes to save".into());
@@ -991,7 +1139,7 @@ impl Store {
                     if plan.kind == "restore" {
                         "Restored"
                     } else {
-                        "Relay"
+                        "Tackroom"
                     },
                 )?;
             }
@@ -1014,20 +1162,19 @@ impl Store {
         if result.is_err() {
             self.recover(false)?;
         }
-        result
+        result.map(|_| id)
     }
     pub fn journal(&self, plan: &Plan) -> Result<i64> {
-        let label = format!(
-            "{} · {} destination{}{}",
-            plan.kind,
-            plan.changes.len(),
-            if plan.changes.len() == 1 { "" } else { "s" },
-            if plan.draft != 0 { " · draft" } else { "" }
-        );
         self.db
             .execute(
-                "INSERT INTO operations(scope,label,body) VALUES(?,?,?)",
-                params![plan.scope, label, encode(plan)?],
+                "INSERT INTO operations(scope,label,detail,marks,body) VALUES(?,?,?,?,?)",
+                params![
+                    plan.scope,
+                    plan.label(),
+                    plan.detail(),
+                    encode(&plan.marks())?,
+                    encode(plan)?
+                ],
             )
             .map_err(error)?;
         Ok(self.db.last_insert_rowid())

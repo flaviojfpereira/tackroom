@@ -1,7 +1,7 @@
 {
-  "productName": "Relay",
-  "version": "0.2.0",
-  "identifier": "app.relay.harnesses",
+  "productName": "Tackroom",
+  "version": "0.3.0",
+  "identifier": "app.tackroom.harnesses",
   "build": {
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build",
@@ -11,7 +11,7 @@
   "app": {
     "windows": [
       {
-        "title": "Relay", "width": 1160, "height": 780,
+        "title": "Tackroom", "width": 1160, "height": 780,
         "minWidth": 900, "minHeight": 610, "center": true,
         "titleBarStyle": "Overlay", "hiddenTitle": true, "trafficLightPosition": { "x": 13, "y": 29 },
         "backgroundColor": "#000000"

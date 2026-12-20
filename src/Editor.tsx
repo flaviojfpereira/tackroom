@@ -1,7 +1,17 @@
 import { useEffect, useRef, useState, useMemo, type ReactNode } from 'react'
 import { diffLines } from 'diff'
 import { X, ArrowUp, Check, Columns2, Rows2 } from 'lucide-react'
-import { agents, Worker, type Agent, type Snapshot, type Edit, type Change, type Request } from './library'
+import {
+  agents,
+  basename,
+  Readers,
+  Worker,
+  type Agent,
+  type Snapshot,
+  type Edit,
+  type Change,
+  type Request,
+} from './library'
 
 export function Modal({
   title,
@@ -18,7 +28,9 @@ export function Modal({
   useEffect(() => {
     const d = ref.current!
     d.showModal()
-    d.querySelector<HTMLInputElement>('input[type=text]')?.select()
+    const name = d.querySelector<HTMLInputElement>('.flow > input[type=text]')
+    if (name) name.select()
+    else d.querySelector<HTMLButtonElement>('footer .primary')?.focus()
     return () => d.close()
   }, [])
   return (
@@ -27,6 +39,12 @@ export function Modal({
       onCancel={(e) => {
         e.preventDefault()
         if (!busy) close()
+      }}
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault()
+          if (!e.repeat) ref.current!.querySelector<HTMLButtonElement>('footer .primary')?.click()
+        }
       }}
     >
       <div className="bar dialoghead">
@@ -41,7 +59,8 @@ export function Modal({
   )
 }
 export function Comparison({ edit }: { edit: Edit }) {
-  const [split, setSplit] = useState(innerWidth >= 1150)
+  const [split, setSplit] = useState(false)
+  const [full, setFull] = useState(false)
   const parts = useMemo(
     () =>
       diffLines(edit.before ?? '', edit.after ?? '', { timeout: 180 }) ?? [
@@ -57,6 +76,9 @@ export function Comparison({ edit }: { edit: Edit }) {
       <div className="bar">
         <small>{edit.before === null ? 'New' : edit.after === null ? 'Remove' : 'Before → After'}</small>
         <i />
+        {edit.before !== null && edit.after !== null && (
+          <button onClick={() => setFull(!full)}>{full ? 'Only changes' : 'Whole file'}</button>
+        )}
         <button onClick={() => setSplit(!split)}>
           {split ? <Rows2 /> : <Columns2 />}
           {split ? 'Unified' : 'Side by side'}
@@ -77,18 +99,28 @@ export function Comparison({ edit }: { edit: Edit }) {
             b = right
           left += old.length
           right += next.length
-          const cells = (list: string[], start: number, sign: string) => (
+          const head = i ? 3 : 0
+          const cells = (
+            list: string[],
+            start: number,
+            sign: string,
+            tail = list.length - (parts[i + 1] ? 3 : 0),
+          ) => (
             <div>
-              {list.map((line, n) => (
-                <div key={n}>
-                  <div className={sign === '+' ? 'plus' : sign === '−' ? 'minus' : ''}>
-                    <span>
-                      {start + n + 1} {sign}
-                    </span>
-                    {line || ' '}
+              {list.map((line, n) =>
+                !full && sign === ' ' && n >= head && n < tail ? (
+                  n === head && <small key={n}>⋯ {tail - head} unchanged lines</small>
+                ) : (
+                  <div key={n}>
+                    <div className={sign === '+' ? 'plus' : sign === '−' ? 'minus' : ''}>
+                      <span>
+                        {start + n + 1} {sign}
+                      </span>
+                      {line || ' '}
+                    </div>
                   </div>
-                </div>
-              ))}
+                ),
+              )}
             </div>
           )
           return (
@@ -113,129 +145,206 @@ function Resource({ edit }: { edit: Edit }) {
     </details>
   )
 }
-export function Difference({ change: c }: { change: Change }) {
+export function Difference({ change: c, display }: { change: Change; display: (path: string) => string }) {
   return (
     <section className="change">
-      <code>{c.path}</code>
-      <small>
-        {c.readers.join(' · ') || 'No known reader'} · {c.bytes.toLocaleString()} B
-      </small>
+      <div className="bar">
+        <b>{basename(c.path)}</b>
+        <code className="cut">{display(c.path)}</code>
+        <i />
+        {c.readers.length > 1 && <small>Read by {c.readers.length} tools</small>}
+        <Readers list={c.readers} />
+      </div>
       {c.conflict && (
         <details className="warn">
-          <summary>Both copies changed · show common base</summary>
-          <pre>{c.base ?? 'Absent at duplication'}</pre>
+          <summary>This file changed in both places · show the version they started from</summary>
+          <pre>{c.base ?? 'The file did not exist yet'}</pre>
         </details>
       )}
       {c.before !== c.after && <Comparison edit={c} />}
-      <details open={c.before === c.after || c.resources.length <= 1}>
-        <summary>{c.resources.length || 'No'} resource changes</summary>
-        {c.resources.map((r) => (
-          <code key={r}>{r}</code>
-        ))}
-      </details>
+      {(c.before === c.after || c.resources.length > 1) && (
+        <details open={c.before === c.after}>
+          <summary>In the folder · {c.resources.length}</summary>
+          {c.resources.map((r) => (
+            <code key={r}>{r}</code>
+          ))}
+        </details>
+      )}
       {c.supporting.map((edit) => (
         <Resource key={edit.path} edit={edit} />
       ))}
     </section>
   )
 }
+
+/** Headings of a Markdown file, without the # lines inside code blocks. */
+function headings(lines: string[]) {
+  let fence = ''
+  return lines.flatMap((line, at) => {
+    const mark = /^\s*(```|~~~)/.exec(line)?.[1]
+    if (mark) fence = fence === mark ? '' : fence || mark
+    const level = /^(#{1,6}) +\S/.exec(line)?.[1].length
+    return !fence && level ? [{ at, level, title: line.trim() }] : []
+  })
+}
+/** Adds the rule at the end of the section, or of the file when there is no such heading. */
+export function insert(before: string, rule: string, heading: string) {
+  const lines = before.split(/\r?\n/)
+  const all = headings(lines)
+  const from = all.findIndex((h) => h.title === heading)
+  let end =
+    from < 0
+      ? lines.length
+      : (all.slice(from + 1).find((h) => h.level <= all[from].level)?.at ?? lines.length)
+  const rest = lines.slice(end)
+  while (end > 0 && !lines[end - 1].trim()) end--
+  const bullet = /^\s*[-*] /
+  const gap = !end || (bullet.test(lines[end - 1]) && bullet.test(rule)) ? [] : ['']
+  const out = [...lines.slice(0, end), ...gap, ...rule.trim().split('\n'), '', ...rest]
+  return out.join(before.includes('\r\n') ? '\r\n' : '\n')
+}
+
 export function Composer({
   data,
   review,
-  agent,
   scope,
   compact,
   disabled,
+  named,
 }: {
   data: Snapshot
   review: (req: Request) => void
-  agent: Agent | null
   scope: string
   compact: boolean
   disabled: boolean
+  named: boolean
 }) {
   const { destinations, files } = data.inventory
   const { selected, draft, profiles } = data.workspace
-  const key = JSON.stringify(['compose', scope, selected])
-  const [text, setText] = useState(() => sessionStorage.getItem(key) ?? '')
-  const [chosen, setChosen] = useState<Agent[]>(agent ? [agent] : [])
+  const key = JSON.stringify(['compose', scope, selected, compact])
+  const [text, setText] = useState(() => localStorage.getItem(key) ?? '')
+  const [chosen, setChosen] = useState<Agent[]>(() => JSON.parse(localStorage.getItem('targets') ?? '[]'))
+  const [heading, setHeading] = useState('')
+  const [active, setActive] = useState(compact)
+  const ref = useRef<HTMLDivElement>(null)
+  const open = active || !!text
+  useEffect(() => localStorage.setItem('targets', JSON.stringify(chosen)), [chosen])
   useEffect(() => {
-    if (agent) setChosen([agent])
-  }, [agent])
-  const paths = [...new Set(chosen.map((a) => destinations[a]))]
-  const enabled = !disabled && text.trim() && paths.length && paths.every((p) => files[p] && !files[p].locked)
+    if (compact || !active) return
+    const away = (e: Event) => {
+      if (!ref.current?.contains(e.target as Node)) setActive(false)
+    }
+    document.addEventListener('pointerdown', away)
+    return () => document.removeEventListener('pointerdown', away)
+  }, [active, compact])
+  const usable = agents.filter((a) => files[destinations[a]] && !files[destinations[a]].locked)
+  const picked = chosen.filter((a) => usable.includes(a))
+  const targets = [...new Set(picked.map((a) => destinations[a]))]
+  // A file that imports another target would hand Claude Code the same rule twice.
+  const paths = targets.filter((p) => !targets.some((t) => t !== p && files[t].imported_by.includes(p)))
+  const others = agents.filter((a) => !picked.includes(a) && paths.some((p) => files[p].readers.includes(a)))
+  const sections = paths.length === 1 ? headings((files[paths[0]].text ?? '').split(/\r?\n/)) : []
+  const ready = !disabled && !!text.trim() && paths.length > 0
   function send() {
-    if (!enabled) return
+    if (!ready) return
     review({
       kind: 'edit',
-      edits: paths.map((path) => {
-        const before = files[path].text
-        const add =
-          (!before || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n') +
-          text.trim() +
-          '\n'
-        return {
-          path,
-          before,
-          after: (before ?? '') + (before?.includes('\r\n') ? add.replace(/\r?\n/g, '\r\n') : add),
-        }
-      }),
+      edits: paths.map((path) => ({
+        path,
+        before: files[path].text,
+        after: insert(files[path].text ?? '', text.trim(), sections.length ? heading : ''),
+      })),
     })
   }
   return (
-    <div className={'composer ' + (compact ? 'full' : '')}>
+    <div className={'composer ' + (open ? 'open' : '')} ref={ref}>
       <textarea
-        placeholder="What should your agents remember?"
-        aria-label="New instruction"
+        rows={1}
+        placeholder="What should your tools remember?"
+        aria-label="New rule"
         value={text}
+        onFocus={() => setActive(true)}
         onChange={(e) => {
           setText(e.target.value)
-          sessionStorage.setItem(key, e.target.value)
+          localStorage.setItem(key, e.target.value)
         }}
         onKeyDown={(e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
             e.preventDefault()
-            send()
+            if (!e.repeat) send()
+          }
+          if (e.key === 'Escape' && !compact) {
+            e.stopPropagation()
+            e.currentTarget.blur()
+            setActive(false)
           }
         }}
       />
-      <div className="bar wrap choices">
-        {agents.map((a) => (
-          <button
-            key={a}
-            title={destinations[a]}
-            aria-pressed={chosen.includes(a)}
-            disabled={!files[destinations[a]] || files[destinations[a]].locked}
-            onClick={() => setChosen(chosen.includes(a) ? chosen.filter((x) => x !== a) : [...chosen, a])}
-          >
-            <Worker agent={a} size={15} />
-            {a}
-            {chosen.includes(a) && <Check />}
-          </button>
-        ))}
-        <button
-          onClick={() =>
-            setChosen(
-              chosen.length
-                ? []
-                : agents.filter((a) => files[destinations[a]] && !files[destinations[a]].locked),
-            )
-          }
-        >
-          {chosen.length ? 'Clear' : 'All'}
-        </button>
-      </div>
-      <div className="bar">
-        <small>
-          {draft ? 'Draft in ' : 'Writes to '}
-          {profiles.find((p) => p.id === selected)?.name ?? 'project'}
-          {paths.length ? ' · ' + paths.length + ' destination' + (paths.length === 1 ? '' : 's') : ''}
-        </small>
-        <i />
-        <button disabled={!enabled} className="primary" onClick={send}>
-          Review <ArrowUp />
-        </button>
-      </div>
+      {open && (
+        <>
+          <div className="bar wrap chips">
+            {agents.map((a) => (
+              <button
+                key={a}
+                className={'chip c' + agents.indexOf(a)}
+                title={
+                  usable.includes(a)
+                    ? destinations[a]
+                    : (files[destinations[a]]?.locked ?? 'Its file cannot be read')
+                }
+                aria-pressed={picked.includes(a)}
+                disabled={!usable.includes(a)}
+                onClick={() => setChosen(chosen.includes(a) ? chosen.filter((x) => x !== a) : [...chosen, a])}
+              >
+                <Worker agent={a} size={15} />
+                {a}
+                {picked.includes(a) && <Check />}
+              </button>
+            ))}
+            <button className="quiet" onClick={() => setChosen(picked.length ? [] : usable)}>
+              {picked.length ? 'None' : 'All'}
+            </button>
+          </div>
+          <div className="bar">
+            {paths.length ? (
+              <small className="cut">
+                Adds to {paths.map((p) => basename(p)).join(' and ')}
+                {named && ' in ' + (profiles.find((p) => p.id === selected)?.name ?? 'the project')}
+                {draft && ' · draft'}
+                {others.length > 0 && ' · also read by ' + others.join(', ')}
+              </small>
+            ) : (
+              <small className="hint">Pick a tool first</small>
+            )}
+            {sections.length > 0 && (
+              <select
+                aria-label="Where in the file"
+                value={heading}
+                onChange={(e) => setHeading(e.target.value)}
+              >
+                <option value="">At the end</option>
+                {[...new Set(sections.map((h) => h.title))].map((title) => (
+                  <option key={title} value={title}>
+                    {title.replace(/^#+ */, (m) => '\u2003'.repeat(m.trim().length - 1) + 'Under ')}
+                  </option>
+                ))}
+              </select>
+            )}
+            <i />
+            <button disabled={!ready} className="primary" onClick={send}>
+              Review <kbd>⌘↩</kbd>
+              <ArrowUp />
+            </button>
+          </div>
+        </>
+      )}
+      {!open && (
+        <span className="readers" aria-hidden>
+          {picked.map((a) => (
+            <Worker key={a} agent={a} size={15} />
+          ))}
+        </span>
+      )}
     </div>
   )
 }

@@ -7,7 +7,7 @@ struct Fixture(Store);
 impl Fixture {
     fn new() -> Self {
         let home = std::env::temp_dir().join(format!(
-            "relay-{}-{}",
+            "tackroom-{}-{}",
             std::process::id(),
             std::thread::current().name().unwrap().replace(':', "-")
         ));
@@ -244,8 +244,8 @@ fn request(s: &Store, kind: &str, profile: i64) -> Request {
 }
 fn commit(s: &Store, r: Request) {
     let preview = s.preview(r).unwrap();
-    assert!(!preview.blocked, "{:?}", preview.notes);
-    s.confirm(preview.token).unwrap()
+    assert!(!preview.blocked, "{:?}", preview.blocks);
+    s.confirm(preview.token).unwrap();
 }
 fn duplicate(s: &Store) {
     commit(
@@ -772,4 +772,282 @@ fn changed_root_and_directory_substitution_are_rejected() {
     let untouched = f.put("codex-user/AGENTS.md/important", "keep");
     assert!(f.0.preview(request(&f.0, "switch", 2)).is_err());
     assert_eq!(fs::read_to_string(untouched).unwrap(), "keep");
+}
+
+#[test]
+fn links_and_imports_count_as_reading() {
+    let f = Fixture::new();
+    let s = &f.0;
+    for mode in ["link", "import"] {
+        f.put(&format!("{mode}/.git/HEAD"), "ref");
+        let agents = f.put(&format!("{mode}/AGENTS.md"), "shared");
+        let repo = agents.parent().unwrap();
+        let claude = repo.join("CLAUDE.md");
+        if mode == "link" {
+            std::os::unix::fs::symlink("AGENTS.md", &claude).unwrap();
+        } else {
+            fs::write(&claude, "@AGENTS.md\n").unwrap();
+        }
+        s.remember(repo).unwrap();
+        let inv = s.snapshot(repo.to_str().unwrap()).unwrap().inventory;
+        assert_eq!(inv.files[&agents].readers.len(), 4, "{mode}");
+        assert!(inv.alerts.is_empty(), "{:?}", inv.alerts);
+        assert!(inv.files[&inv.destinations["Claude Code"]].locked.is_none());
+        if mode == "link" {
+            assert_eq!(inv.files[&agents].aliases, std::slice::from_ref(&claude));
+            let mut r = edit(&agents, Some("shared"), "shared\nrule");
+            r.path = inv.destinations["Claude Code"].clone();
+            s.apply(repo.to_str().unwrap(), &[r]).unwrap();
+            assert!(claude.is_symlink());
+            assert_eq!(fs::read_to_string(&agents).unwrap(), "shared\nrule");
+        }
+    }
+}
+
+#[test]
+fn imports_follow_the_documented_rules() {
+    let f = Fixture::new();
+    let main = f.put(
+        ".claude/CLAUDE.md",
+        "@RTK.md\nSee @sub/deep.md, and `@quoted.md`.\n```\n@fenced.md\n```\nMail me@example.md or @someone\n@gone.md\n@My\\ Notes.md\n",
+    );
+    let rtk = f.put(".claude/RTK.md", "one");
+    let deep = f.put(".claude/sub/deep.md", "@~/else.md");
+    let other = f.put("else.md", "two");
+    let notes = f.put(".claude/My Notes.md", "three");
+    let inv = f.0.snapshot("").unwrap().inventory;
+    for p in [&rtk, &deep, &other, &notes] {
+        assert_eq!(inv.files[p].readers, ["Claude Code"], "{}", p.display());
+    }
+    assert_eq!(inv.files[&other].imported_by, [deep]);
+    let warning = inv.files[&main].warning.as_deref().unwrap();
+    assert!(warning.contains("gone.md") && !warning.contains("quoted"));
+    assert!(!warning.contains("fenced") && !warning.contains("someone"));
+}
+
+#[test]
+fn a_link_out_of_the_project_is_shown_but_not_editable() {
+    let f = Fixture::new();
+    let outside = f.put("private/notes.md", "mine");
+    let head = f.put("repo/.git/HEAD", "ref");
+    let repo = head.parent().unwrap().parent().unwrap();
+    std::os::unix::fs::symlink(&outside, repo.join("CLAUDE.md")).unwrap();
+    f.0.remember(repo).unwrap();
+    let scope = repo.to_str().unwrap();
+    let inv = f.0.snapshot(scope).unwrap().inventory;
+    assert!(inv.files[&outside].locked.is_some());
+    assert!(
+        f.0.apply(scope, &[edit(&outside, Some("mine"), "bad")])
+            .is_err()
+    );
+}
+
+#[test]
+fn readers_of_files_that_only_exist_in_a_profile() {
+    let f = Fixture::new();
+    let inv = f.0.snapshot("").unwrap().inventory;
+    for (path, who) in [
+        (".gemini/AGENTS.md", "Antigravity"),
+        (".gemini/config/AGENTS.md", "Antigravity"),
+        (".copilot/instructions/team/x.instructions.md", "Copilot"),
+        (".gemini/skills/build", "Antigravity"),
+        ("codex-user/skills/build", "Codex"),
+        (".claude/output-styles/x.md", "Claude Code"),
+    ] {
+        assert_eq!(inv.readers(&f.0.roots.home.join(path)), [who], "{path}");
+    }
+}
+
+#[test]
+fn active_style_prefers_the_project() {
+    let f = Fixture::new();
+    f.put(".claude/settings.json", r#"{"outputStyle":"Short"}"#);
+    f.put("repo/.git/HEAD", "ref");
+    let p = f.put("repo/.claude/settings.json", r#"{"outputStyle":"Long"}"#);
+    let repo = p.parent().unwrap().parent().unwrap();
+    f.0.remember(repo).unwrap();
+    let style = |scope: &str| f.0.snapshot(scope).unwrap().inventory.active_style;
+    assert_eq!(style("").as_deref(), Some("Short"));
+    assert_eq!(style(repo.to_str().unwrap()).as_deref(), Some("Long"));
+    fs::write(&p, "{}").unwrap();
+    assert_eq!(style(repo.to_str().unwrap()).as_deref(), Some("Short"));
+}
+
+#[test]
+fn skills_can_be_edited_undone_and_restored() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let p = f.put(".claude/skills/build/SKILL.md", DOC);
+    let helper = f.put(".claude/skills/build/scripts/go", "x");
+    let links = s.roots.home.join(".agents/skills");
+    fs::create_dir_all(&links).unwrap();
+    std::os::unix::fs::symlink(p.parent().unwrap(), links.join("build")).unwrap();
+    let next = DOC.replace("Run checks", "Run all checks");
+    assert!(s.apply("", &[edit(&p, Some(DOC), "no header")]).is_err());
+    s.apply("", &[edit(&p, Some(DOC), &next)]).unwrap();
+    assert_eq!(fs::read_to_string(&p).unwrap(), next);
+    assert!(helper.exists() && links.join("build").is_symlink());
+    let snap = s.snapshot("").unwrap();
+    assert_eq!(snap.history.len(), 2);
+    let group = &snap.workspace.groups[0];
+    assert!(group.undo && group.detail.contains("Run all checks"));
+    let id = group.id;
+    commit(
+        s,
+        Request {
+            id,
+            ..request(s, "undo", 1)
+        },
+    );
+    assert_eq!(fs::read_to_string(&p).unwrap(), DOC);
+    assert!(!s.snapshot("").unwrap().workspace.groups[1].undo);
+}
+
+#[test]
+fn skills_in_a_profile_are_edited_there_and_others_stay_out() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let p = f.put(".claude/skills/build/SKILL.md", DOC);
+    f.put(".claude/skills/build/scripts/go", "x");
+    let other = f.put(
+        ".claude/skills/other/SKILL.md",
+        "---\nname: other\ndescription: Other\n---\n",
+    );
+    commit(
+        s,
+        Request {
+            name: "Experimental".into(),
+            paths: vec![p.clone()],
+            ..request(s, "duplicate", 1)
+        },
+    );
+    let next = DOC.replace("Run checks", "Try this");
+    commit(
+        s,
+        Request {
+            edits: vec![edit(&p, Some(DOC), &next)],
+            ..request(s, "edit", 2)
+        },
+    );
+    assert_eq!(fs::read_to_string(&p).unwrap(), DOC);
+    let inv = s.view("", 2).unwrap().inventory;
+    assert_eq!(inv.files[&p].text.as_deref(), Some(next.as_str()));
+    assert!(inv.files[&p].locked.is_none() && inv.files[&other].locked.is_some());
+    commit(s, request(s, "switch", 2));
+    assert_eq!(fs::read_to_string(&p).unwrap(), next);
+    let changed = "---\nname: other\ndescription: Edited\n---\n";
+    let before = fs::read_to_string(&other).unwrap();
+    s.apply("", &[edit(&other, Some(&before), changed)])
+        .unwrap();
+    commit(s, request(s, "switch", 1));
+    assert_eq!(fs::read_to_string(&p).unwrap(), DOC);
+    assert_eq!(fs::read_to_string(&other).unwrap(), changed);
+}
+
+#[test]
+fn history_names_the_change_and_offers_only_working_undo() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let p = f.put(".claude/CLAUDE.md", "a\n");
+    let mut text = "a\n".to_owned();
+    for i in 1..=3 {
+        let next = format!("{text}Rule {i}\n");
+        s.apply("", &[edit(&p, Some(&text), &next)]).unwrap();
+        text = next;
+    }
+    let groups = s.snapshot("").unwrap().workspace.groups;
+    assert_eq!(groups[0].label, "CLAUDE.md");
+    assert_eq!(groups[0].detail, "+ Rule 3");
+    assert_eq!(
+        groups.iter().map(|g| g.undo).collect::<Vec<_>>(),
+        [true, false, false]
+    );
+    fs::write(&p, "changed elsewhere").unwrap();
+    assert!(!s.snapshot("").unwrap().workspace.groups[0].undo);
+}
+
+#[test]
+fn one_unreadable_file_does_not_hide_the_profile() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let p = f.put("codex-user/AGENTS.md", "base");
+    f.put(".claude/CLAUDE.md", "other");
+    duplicate(s);
+    fs::hard_link(&p, s.roots.home.join("second-name")).unwrap();
+    let inv = s.view("", 2).unwrap().inventory;
+    assert!(inv.alerts.iter().any(|a| a.contains("AGENTS.md")));
+    assert!(s.preview(request(s, "switch", 2)).is_err());
+}
+
+#[test]
+fn projects_can_be_forgotten_and_history_cleared() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let p = f.put(".claude/CLAUDE.md", "secret one");
+    s.apply("", &[edit(&p, Some("secret one"), "two")]).unwrap();
+    let repo = f.put("repo/AGENTS.md", "x").parent().unwrap().to_owned();
+    s.remember(&repo).unwrap();
+    s.manage(&Request {
+        paths: vec![repo.clone()],
+        ..request(s, "forget", 0)
+    })
+    .unwrap();
+    assert!(s.snapshot("").unwrap().recent.is_empty() && repo.exists());
+    s.manage(&request(s, "clear history", 0)).unwrap();
+    let snap = s.snapshot("").unwrap();
+    assert!(snap.workspace.groups.is_empty());
+    assert_eq!(snap.history.len(), 1);
+    assert_eq!(fs::read_to_string(p).unwrap(), "two");
+}
+
+#[test]
+fn relay_data_moves_over_once_and_stays_behind() {
+    let f = Fixture::new();
+    let p = f.put(".claude/CLAUDE.md", "one");
+    let old = f.0.roots.home.join("app.relay.harnesses");
+    let new = f.0.roots.home.join("app.tackroom.harnesses");
+    fs::create_dir_all(&old).unwrap();
+    fs::create_dir_all(&new).unwrap();
+    let open = |p: PathBuf| {
+        Store::new(
+            f.0.roots.clone(),
+            rusqlite::Connection::open(p).unwrap(),
+            false,
+        )
+        .unwrap()
+    };
+    let relay = open(old.join("relay.sqlite3"));
+    relay.apply("", &[edit(&p, Some("one"), "two")]).unwrap();
+    relay
+        .db
+        .execute_batch(
+            "ALTER TABLE operations DROP COLUMN detail; ALTER TABLE operations DROP COLUMN marks;
+             UPDATE operations SET label='edit · 1 destination'; PRAGMA user_version=2;",
+        )
+        .unwrap();
+    adopt_relay_data(&new).unwrap();
+    let s = open(new.join("tackroom.sqlite3"));
+    let group = &s.snapshot("").unwrap().workspace.groups[0];
+    assert!(group.undo && group.label == "CLAUDE.md" && group.detail == "+ two");
+    assert_eq!(s.snapshot("").unwrap().history.len(), 2);
+    s.apply("", &[edit(&p, Some("two"), "three")]).unwrap();
+    adopt_relay_data(&new).unwrap();
+    assert_eq!(s.snapshot("").unwrap().history.len(), 3);
+    assert!(old.join("relay.sqlite3").exists());
+}
+
+#[test]
+fn a_linked_skills_folder_is_read_by_both_tools() {
+    let f = Fixture::new();
+    let p = f.put(".agents/skills/build/SKILL.md", DOC);
+    f.put(".agents/skills/build/scripts/go", "x");
+    fs::create_dir_all(&f.0.roots.claude).unwrap();
+    std::os::unix::fs::symlink(
+        f.0.roots.home.join(".agents/skills"),
+        f.0.roots.claude.join("skills"),
+    )
+    .unwrap();
+    let inv = f.0.snapshot("").unwrap().inventory;
+    assert_eq!(inv.files[&p].readers.len(), 4);
+    assert!(inv.files[&p].locked.is_none() && inv.alerts.is_empty());
 }

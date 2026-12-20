@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Default, Debug)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Hash, Clone, Default, Debug)]
 pub enum Image {
     #[default]
     Missing,
@@ -83,6 +83,19 @@ impl Image {
             Self::File(data, _) => std::str::from_utf8(data).ok(),
             Self::Folder(files, _) => files.get("SKILL.md")?.text(),
             _ => None,
+        }
+    }
+    pub fn with_text(&self, text: &str) -> Self {
+        match self {
+            Self::File(_, mode) => Self::File(text.into(), *mode),
+            Self::Folder(files, mode) => {
+                let mut files = files.clone();
+                if let Some(main) = files.get_mut("SKILL.md") {
+                    *main = main.with_text(text);
+                }
+                Self::Folder(files, *mode)
+            }
+            _ => Self::File(text.into(), 0o600),
         }
     }
     pub fn size(&self) -> u64 {
@@ -177,7 +190,7 @@ pub fn replace(path: &Path, before: &Image, after: &Image) -> Result<(), String>
     check_parents(parent)?;
     fs::create_dir_all(parent).map_err(error)?;
     let tmp = parent.join(format!(
-        ".relay-{}-{}",
+        ".tackroom-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod bridge;
 mod bundle;
 mod discovery;
 mod profiles;
@@ -10,8 +12,12 @@ mod transfer;
 
 use discovery::Roots;
 use profiles::{Preview, Request};
-use std::{fs, path::PathBuf, sync::Mutex};
-use store::{Snapshot, Store};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+use store::{Snapshot, Store, error, location};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -79,12 +85,42 @@ async fn manage(req: Request, state: Shared<'_>, app: tauri::AppHandle) -> Resul
     Ok(())
 }
 #[tauri::command]
-async fn confirm(token: u32, state: Shared<'_>, app: tauri::AppHandle) -> Result<(), String> {
+async fn confirm(token: u32, state: Shared<'_>, app: tauri::AppHandle) -> Result<i64, String> {
     let store = state.lock().map_err(|e| e.to_string())?;
     verify_roots(&store)?;
-    store.confirm(token)?;
+    let id = store.confirm(token)?;
     let _ = app.emit("saved", ());
-    Ok(())
+    Ok(id)
+}
+
+#[tauri::command]
+async fn reveal(path: PathBuf) -> Result<(), String> {
+    if !path.is_absolute() || !path.exists() {
+        return Err("There is no file to show yet".into());
+    }
+    std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(path)
+        .status()
+        .map(|_| ())
+        .map_err(error)
+}
+
+/// The app was called Relay before. Take a copy of its data once and leave the original alone.
+fn adopt_relay_data(data: &Path) -> Result<(), String> {
+    let new = data.join("tackroom.sqlite3");
+    let old = data
+        .with_file_name("app.relay.harnesses")
+        .join("relay.sqlite3");
+    if new.exists() || !old.exists() {
+        return Ok(());
+    }
+    let copy = data.join("from-relay.sqlite3");
+    let _ = fs::remove_file(&copy);
+    rusqlite::Connection::open_with_flags(&old, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|db| db.execute("VACUUM INTO ?1", [location(&copy).unwrap_or_default()]))
+        .map_err(error)?;
+    fs::rename(copy, new).map_err(error)
 }
 
 fn resolve_roots(home: PathBuf) -> Roots {
@@ -104,7 +140,9 @@ fn resolve_roots(home: PathBuf) -> Roots {
 
 fn verify_roots(store: &Store) -> Result<(), String> {
     if store.roots != resolve_roots(store.roots.home.clone()) {
-        return Err("Configuration root moved. Restart Relay to review the new location.".into());
+        return Err(
+            "A tool's settings folder moved. Restart Tackroom to use the new place.".into(),
+        );
     }
     Ok(())
 }
@@ -127,10 +165,11 @@ fn main() {
                 .create(true)
                 .truncate(false)
                 .write(true)
-                .open(data.join("relay.lock"))?;
+                .open(data.join("tackroom.lock"))?;
             lock.try_lock()?;
             app.manage(lock);
-            let db = rusqlite::Connection::open(data.join("relay.sqlite3"))?;
+            adopt_relay_data(&data)?;
+            let db = rusqlite::Connection::open(data.join("tackroom.sqlite3"))?;
             let shortcut = app
                 .global_shortcut()
                 .on_shortcut("CmdOrCtrl+Shift+Space", |app, _, event| {
@@ -144,12 +183,8 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "capture" {
-                    api.prevent_close();
-                    let _ = window.hide();
-                } else {
-                    window.app_handle().exit(0);
-                }
+                api.prevent_close();
+                let _ = window.hide();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -159,8 +194,18 @@ fn main() {
             revision,
             preview,
             manage,
-            confirm
+            confirm,
+            reveal
         ])
-        .run(tauri::generate_context!())
-        .expect("Could not launch Relay");
+        .build(tauri::generate_context!())
+        .expect("Could not launch Tackroom")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event
+                && let Some(w) = _app.get_webview_window("main")
+            {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        });
 }

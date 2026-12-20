@@ -9,14 +9,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn target(store: &Store, scope: &str, agent: &str) -> Result<(PathBuf, Vec<String>), String> {
+fn target(store: &Store, scope: &str, agent: &str) -> Result<PathBuf, String> {
     let project = !scope.is_empty();
     let dir = if project {
         Path::new(scope)
     } else {
         &store.roots.home
     };
-    let p = match agent {
+    Ok(match agent {
         "Claude Code" if !project => store.roots.claude.join("skills"),
         "Claude Code" => dir.join(".claude/skills"),
         "Antigravity" if !project => dir.join(".gemini/config/skills"),
@@ -26,16 +26,8 @@ fn target(store: &Store, scope: &str, agent: &str) -> Result<(PathBuf, Vec<Strin
         } else {
             ".copilot/skills"
         }),
-        _ => return Err("Choose a harness".into()),
-    };
-    let ids = if p.ends_with(".agents/skills") {
-        vec!["Codex".into(), "Antigravity".into(), "Copilot".into()]
-    } else if project && agent == "Claude Code" {
-        vec![agent.into(), "Copilot".into()]
-    } else {
-        vec![agent.into()]
-    };
-    Ok((p, ids))
+        _ => return Err("Choose a tool".into()),
+    })
 }
 
 pub fn missing(text: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
@@ -73,7 +65,7 @@ pub fn prepare(
             .ok_or("Select a discovered skill")?;
         let source = path.parent().ok_or("Missing source")?;
         if item.path != *path && !item.aliases.contains(path) {
-            return Err("Externally maintained link · inspect its source outside Relay".into());
+            return Err("This skill is a link to another folder. Copy it from there.".into());
         }
         let mut bundle = origin
             .and_then(|m| m.get(source))
@@ -114,18 +106,20 @@ pub fn prepare(
             .transpose()?
             .unwrap_or(false);
         let policy = bundle.get(Path::new("agents/openai.yaml")).is_some();
-        let (root, readers) = if (manual || policy) && r.agent == "Codex" && r.scope.is_empty() {
+        let root = if (manual || policy) && r.agent == "Codex" && r.scope.is_empty() {
             plan.notes.push(
-                "Codex-only destination · keep invocation policy out of shared skill folders."
-                    .into(),
+                "Goes to Codex's own folder, because only Codex follows its start rules.".into(),
             );
-            (store.roots.codex.join("skills"), vec!["Codex".to_owned()])
+            store.roots.codex.join("skills")
         } else {
             target(store, &r.scope, &r.agent)?
         };
+        let readers: Vec<String> = inv.readers(&root).iter().map(|s| s.to_string()).collect();
         if (manual || policy) && readers.len() > 1 {
-            plan.notes
-                .push("Blocked · shared readers may ignore invocation restrictions".into());
+            plan.blocks.push(format!(
+                "{name} may only start when you ask for it. {} share this folder and may ignore that.",
+                readers.join(", ")
+            ));
         }
         let dest = root.join(name);
         if (dest == source && current(source)? == bundle)
@@ -144,10 +138,10 @@ pub fn prepare(
         if let Image::Link(_) = disk {
             if dest.canonicalize().is_ok_and(|p| p == source) {
                 plan.notes
-                    .push(format!("Already available by link · {}", dest.display()));
+                    .push(format!("Already available · {}", dest.display()));
                 continue;
             }
-            return Err("Destination is a link. Choose a new name.".into());
+            return Err("There is already a link with this name. Choose a new name.".into());
         }
         let mut before = current(&dest)?;
         if plan.draft != 0 && before == Image::Missing {
@@ -161,32 +155,36 @@ pub fn prepare(
             let key = k.as_str().ok_or("Invalid metadata key")?;
             match key {
                 "name" | "description" | "license" | "metadata" | "disable-model-invocation" => (),
-                "compatibility" | "argument-hint" => plan
-                    .notes
-                    .push(format!("Unresolved · verify {key} for {name}")),
-                _ => plan.notes.push(format!(
-                    "Blocked · verify unsupported {key} in {name} before copying"
+                "compatibility" | "argument-hint" => plan.notes.push(format!(
+                    "Check · other tools may read \"{key}\" differently"
+                )),
+                _ => plan.blocks.push(format!(
+                    "{name} uses the setting \"{key}\", which {} may not know. Remove it first.",
+                    r.agent
                 )),
             }
         }
         if let Some(problem) = missing(&text, |p| bundle.get(Path::new(p)).is_some()) {
-            plan.notes.push(format!("Blocked · {name} · {problem}"))
+            plan.blocks.push(format!("{name} · {problem}"))
         }
         if text.contains("!\x60")
             || text.contains("!\n\x60\x60\x60")
             || text.contains("!\x60\x60\x60")
         {
-            plan.notes
-                .push("Blocked · shell preprocessing cannot be transferred safely".into())
+            plan.blocks.push(format!(
+                "{name} runs shell commands while it loads. Other tools can't do that."
+            ))
         }
         if text.contains('$') || text.contains("~/") {
             plan.notes.push(format!(
-                "Unresolved · check variables and local paths in {name}"
+                "Check · {name} mentions variables or paths in your home folder"
             ))
         }
         if bundle.get(Path::new("agents/openai.yaml")).is_some() && r.agent != "Codex" {
-            plan.notes
-                .push("Blocked · target may ignore Codex policy or tool dependencies".into())
+            plan.blocks.push(format!(
+                "{name} has Codex settings (agents/openai.yaml) that {} ignores.",
+                r.agent
+            ))
         }
         let Image::Folder(files, _) = &mut bundle else {
             return Err("Select an owned skill folder".into());
@@ -194,8 +192,10 @@ pub fn prepare(
         let mut body = text.clone();
         if manual {
             if r.agent != "Codex" || r.link {
-                plan.notes
-                    .push("Blocked · manual invocation cannot be guaranteed here".into())
+                plan.blocks.push(format!(
+                    "{name} may only start when you ask for it. {} can't promise that here.",
+                    r.agent
+                ))
             } else {
                 let Image::Folder(agents, _) = files
                     .entry("agents".into())
@@ -213,7 +213,10 @@ pub fn prepare(
                         0o644,
                     ),
                 );
-                plan.notes.push("Converted · agents/openai.yaml disables implicit invocation for Codex. Kept in the private Codex folder.".into());
+                plan.notes.push(
+                    "Changed · agents/openai.yaml tells Codex to start it only when you ask."
+                        .into(),
+                );
             }
         }
         if name != &old {
@@ -222,7 +225,7 @@ pub fn prepare(
                 .find(|l| l.starts_with("name:"))
                 .ok_or("Rename requires a standalone name field")?;
             body = body.replacen(line, &format!("name: {name}"), 1);
-            plan.notes.push(format!("Converted · {old} → {name}"));
+            plan.notes.push(format!("Changed · {old} → {name}"));
         }
         let prefix = format!("{}/", location(source)?);
         if body.contains(&prefix) {
@@ -239,12 +242,13 @@ pub fn prepare(
                     {
                         output.push_str(&format!("{}/", location(&dest)?));
                         plan.notes.push(format!(
-                            "Converted · {prefix}{rel} → {}/{rel}",
+                            "Changed · {prefix}{rel} → {}/{rel}",
                             dest.display()
                         ));
                     } else {
                         output.push_str(&prefix);
-                        plan.notes.push(format!("Unresolved · {prefix}{rel}"))
+                        plan.notes
+                            .push(format!("Check · still points to {prefix}{rel}"))
                     }
                 }
                 output.push_str(part)
@@ -266,11 +270,11 @@ pub fn prepare(
                 || !item.aliases.is_empty()
                 || !store.stable_link(source)?
             {
-                return Err("Link requires a stable, private source, unchanged metadata and a live Codex destination".into());
+                return Err("This skill can't be shared by link. Copy it instead.".into());
             }
             bundle = Image::Link(source.into());
             plan.notes.push(format!(
-                "Shared link · edits to {} reach all readers. Undo removes only the link.",
+                "One shared copy · edits to {} reach every tool. Undo removes only the link.",
                 source.display()
             ));
         }
@@ -284,21 +288,19 @@ pub fn prepare(
             .get(&dest.join("SKILL.md"))
             .is_some_and(|v| !v.aliases.is_empty() || v.path != dest.join("SKILL.md"))
         {
-            return Err("Shared destination. Choose a new name for a private copy.".into());
+            return Err("Other tools share that skill. Choose a new name for your copy.".into());
         }
         if before != Image::Missing && !r.replace {
-            plan.notes.push(format!(
-                "Blocked · {} exists. Rename or explicitly replace.",
-                dest.display()
+            plan.blocks.push(format!(
+                "A different {name} is already there. Replace it or give this one a new name."
             ))
         }
         if readers.len() > 1 {
-            plan.notes
-                .push(format!("Shared destination · {}", readers.join(", ")))
+            plan.notes.push(format!(
+                "Shared folder · {} all read it",
+                readers.join(", ")
+            ))
         }
-        plan.notes.push(format!(
-            "Preserved · {name} resources and permissions. Verify external tools before use."
-        ));
         if plan
             .changes
             .insert(

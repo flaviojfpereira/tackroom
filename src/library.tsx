@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { FileText, Gem, WandSparkles } from 'lucide-react'
 
 export const agents = ['Claude Code', 'Codex', 'Antigravity', 'Copilot'] as const
@@ -8,13 +9,14 @@ export const icons = { instruction: FileText, skill: Gem, style: WandSparkles }
 export type Item = {
   path: string
   aliases: string[]
+  imported_by: string[]
   readers: Agent[]
   kind: Kind
   name: string
   description: string
   text: string | null
   warning: string | null
-  locked: boolean
+  locked: string | null
   modified: number
 }
 export type Revision = {
@@ -25,6 +27,7 @@ export type Revision = {
   time: number
   deleted: boolean
 }
+export type Save = { id: number; label: string; detail: string; time: number; undo: boolean }
 export type Snapshot = {
   workspace: {
     active: number
@@ -36,7 +39,7 @@ export type Snapshot = {
     profiles: Profile[]
     changes: Change[]
     recovery: string | null
-    groups: { id: number; label: string; time: number }[]
+    groups: Save[]
   }
   inventory: {
     routes: Record<string, Agent[]>
@@ -44,7 +47,9 @@ export type Snapshot = {
     styles: string
     destinations: Record<Agent, string>
     alerts: string[]
+    active_style: string | null
   }
+  personal: Pick<Item, 'path' | 'name' | 'kind' | 'readers'>[]
   home: string
   recent: string[]
   history: Revision[]
@@ -72,7 +77,15 @@ export type Request = {
   id?: number
   edits?: Edit[]
 }
-export type Preview = { token: number; changes: Change[]; blocked: boolean; draft: number; notes: string[] }
+export type Preview = {
+  token: number
+  changes: Change[]
+  blocked: boolean
+  blocks: string[]
+  draft: number
+  notes: string[]
+}
+export const plural = (n: number, s: string) => n + ' ' + s + (n === 1 ? '' : 's')
 export const basename = (path: string) => path.split(/[/\\]/).pop() || path
 export function short(path: string, data: Snapshot, scope: string) {
   if (scope && path.startsWith(scope + '/')) return './' + path.slice(scope.length + 1)
@@ -106,27 +119,81 @@ export function Worker({ agent, size = 19 }: { agent: Agent; size?: number }) {
       viewBox="0 0 20 18"
       width={size}
       height={size * 0.9}
-      aria-label={agent}
-      role="img"
+      aria-hidden
       shapeRendering="crispEdges"
     >
       <path d={silhouettes[i]} fill="currentColor" />
-      <path d={i === 3 ? 'M3 8H9V9H11V8H17V13H11V11H9V13H3Z' : 'M4 8H16V13H4Z'} fill="#191922" />
+      <path d={i === 3 ? 'M3 8H9V9H11V8H17V13H11V11H9V13H3Z' : 'M4 8H16V13H4Z'} fill="#131318" />
       <path className="eyes" d="M6 9H8V12H6ZM12 9H14V12H12Z" fill="currentColor" />
       <path d="M4 14H16V15H4Z" opacity=".18" />
     </svg>
   )
 }
 
-export function Readers({ list }: { list: Agent[] }) {
+export function Readers({ list, slots }: { list: Agent[]; slots?: boolean }) {
+  const title = list.length ? 'Read by ' + list.join(', ') : 'No tool reads this'
   return (
-    <span className="readers" title={'Possible readers · ' + (list.join(', ') || 'None')}>
-      {list.map((agent) => (
-        <span key={agent} className={'reader c' + agents.indexOf(agent)}>
-          <Worker agent={agent} size={16} />
-        </span>
-      ))}
-      {!list.length && 'Ignored'}
+    <span className="readers" role="img" aria-label={title} title={title}>
+      {agents.map((agent) =>
+        list.includes(agent) ? (
+          <Worker key={agent} agent={agent} size={15} />
+        ) : (
+          slots && <span key={agent} className="slot" />
+        ),
+      )}
+      {!list.length && !slots && 'Not read'}
     </span>
+  )
+}
+
+export function Menu({
+  label,
+  className,
+  children,
+}: {
+  label: ReactNode
+  className?: string
+  children: ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!open) return
+    ref.current!.querySelector<HTMLButtonElement>('.sheet button:not(:disabled)')?.focus()
+    const away = (e: Event) => {
+      if (!ref.current?.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('pointerdown', away)
+    return () => document.removeEventListener('pointerdown', away)
+  }, [open])
+  return (
+    <div
+      className="menu"
+      ref={ref}
+      onKeyDown={(e) => {
+        if (!open) return
+        if (e.key === 'Escape') {
+          e.stopPropagation()
+          setOpen(false)
+          ref.current!.querySelector('button')!.focus()
+        }
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault()
+          const rows = [...ref.current!.querySelectorAll<HTMLButtonElement>('.sheet button:not(:disabled)')]
+          rows[
+            rows.indexOf(document.activeElement as HTMLButtonElement) + (e.key === 'ArrowDown' ? 1 : -1)
+          ]?.focus()
+        }
+      }}
+    >
+      <button className={className} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {label}
+      </button>
+      {open && (
+        <div className="sheet" onClick={() => setOpen(false)}>
+          {children}
+        </div>
+      )}
+    </div>
   )
 }

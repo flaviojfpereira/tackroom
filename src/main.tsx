@@ -12,48 +12,58 @@ import {
   Copy,
   Ellipsis,
   FolderOpen,
+  FolderSearch,
+  GitCompareArrows,
   History,
   LayoutGrid,
+  Lock,
   PanelLeft,
   PanelRight,
   Plus,
   RefreshCw,
   Search,
+  SquarePen,
   UserRound,
   X,
-  GitCompareArrows,
-  SquarePen,
-  Network,
 } from 'lucide-react'
 import { Composer, Comparison, Difference, Modal } from './Editor'
+import { Home, Saves } from './Home'
 import {
   agents,
   basename,
   icons,
   kinds,
+  Menu,
+  plural,
   Readers,
   short,
   when,
   Worker,
   type Agent,
-  type Snapshot,
+  type Item,
   type Preview,
   type Request,
   type Revision,
+  type Snapshot,
 } from './library'
 import './styles.css'
 
 const win = getCurrentWindow(),
   compact = win.label === 'capture'
 const nav = { overview: LayoutGrid, ...icons, history: History }
-const labels = { overview: 'Overview', ...kinds, history: 'History', compare: 'Compare' }
+const labels = { overview: 'Overview', ...kinds, history: 'History', compare: 'Differences' }
 type Page = keyof typeof labels
 type View = { scope: string; profile: number; page: Page; agent: Agent | null; file: string; query: string }
 const first: View = { scope: '', profile: 0, page: 'overview', agent: null, file: '', query: '' }
 const toggle = <T,>(arr: T[], val: T) => (arr.includes(val) ? arr.filter((x) => x !== val) : [...arr, val])
-const plural = (n: number, s: string) => n + ' ' + s + (n === 1 ? '' : 's')
 const size = (n: number) =>
-  n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KiB' : (n / 1048576).toFixed(2) + ' MiB'
+  n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'
+const sources: Record<string, string> = {
+  Initial: 'First seen',
+  External: 'Changed in another app',
+  Restored: 'Restored',
+}
+type Toast = { text: string; readers?: Agent[]; undo?: number }
 
 function App() {
   const [view, setView] = useState(first)
@@ -62,20 +72,15 @@ function App() {
     [forward, setForward] = useState<View[]>([])
   const [data, setData] = useState<Snapshot>(),
     [error, setError] = useState(''),
-    [msg, setMsg] = useState('')
+    [toast, setToast] = useState<Toast>()
   const [left, setLeft] = useState(true),
-    [right, setRight] = useState(innerWidth >= 1060)
+    [right, setRight] = useState(() => localStorage.getItem('details') === 'open')
+  useEffect(() => localStorage.setItem('details', right ? 'open' : 'closed'), [right])
   const drag = useRef<{ x: number; y: number; path: string; moving: boolean } | null>(null)
   const [dragging, setDragging] = useState(false)
-  useEffect(() => {
-    const wide = window.matchMedia('(min-width:1060px)')
-    const resize = () => setRight(wide.matches)
-    wide.addEventListener('change', resize)
-    return () => wide.removeEventListener('change', resize)
-  }, [])
   const [selected, setSelected] = useState<string[]>([]),
     [revs, setRevs] = useState<Revision[]>([])
-  const [tab, setTab] = useState('Source'),
+  const [tab, setTab] = useState('Text'),
     [focus, setFocus] = useState('')
   const [form, setForm] = useState<Request>(),
     [review, setReview] = useState<{ req: Request; result: Preview; key: string; generation: number }>()
@@ -86,7 +91,8 @@ function App() {
   const search = useRef<HTMLInputElement>(null),
     seq = useRef(0),
     scroll = useRef<HTMLElement>(null)
-  const [style, setStyle] = useState(''),
+  const [name, setName] = useState(''),
+    [style, setStyle] = useState(''),
     [keep, setKeep] = useState(true)
   const [savedScroll] = useState(new Map<string, number>())
   const refresh = useCallback(async () => {
@@ -129,11 +135,10 @@ function App() {
     }
   }, [refresh])
   useEffect(() => {
-    if (msg) {
-      const t = setTimeout(() => setMsg(''), 2900)
-      return () => clearTimeout(t)
-    }
-  }, [msg])
+    if (!toast) return
+    const t = setTimeout(() => setToast(undefined), toast.undo ? 7000 : 3000)
+    return () => clearTimeout(t)
+  }, [toast])
   const scrollKey = JSON.stringify(view)
   function go(change: Partial<View>, travel = 0) {
     const next = { ...view, ...change }
@@ -151,9 +156,10 @@ function App() {
     if (next.scope !== scope || next.profile !== profile) {
       ++seq.current
       setData(undefined)
+      setToast(undefined)
     }
     setView(next)
-    setTab('Source')
+    setTab('Text')
     setFocus('')
     setSelected([])
     setRevs([])
@@ -163,6 +169,20 @@ function App() {
   useEffect(() => {
     if (scroll.current) scroll.current.scrollTop = savedScroll.get(scrollKey) ?? 0
   }, [scrollKey, !!data])
+  useEffect(() => {
+    const area = document.querySelector<HTMLTextAreaElement>('.source')
+    const q = query.trim().toLowerCase()
+    const at = area && q ? area.value.toLowerCase().indexOf(q) : -1
+    if (!area || at < 0) return
+    const ruler = area.cloneNode() as HTMLTextAreaElement
+    ruler.value = area.value.slice(0, at)
+    ruler.className = 'source ruler'
+    area.after(ruler)
+    area.focus()
+    area.setSelectionRange(at, at + q.length)
+    area.scrollTop = ruler.scrollHeight - area.clientHeight / 2
+    ruler.remove()
+  }, [file, !!data])
   const reset = (s = '', p = 0) => go({ ...first, scope: s, profile: p })
   const capture = () => invoke('show_capture').catch((e) => setError(String(e)))
   async function project() {
@@ -178,18 +198,19 @@ function App() {
     void win.hide()
   }
   const w = data?.workspace
+  const person = w?.profiles.find((p) => p.id === w.selected)
   const draftKey = JSON.stringify([scope, w?.selected, file])
-  const typed = sessionStorage.getItem(draftKey)
+  const typed = localStorage.getItem(draftKey)
   const current = data?.inventory.files[file]
   const base =
     typed === null
       ? (current?.text ?? null)
-      : (JSON.parse(sessionStorage.getItem(draftKey + 'base') ?? 'null') as string | null)
+      : (JSON.parse(localStorage.getItem(draftKey + 'base') ?? 'null') as string | null)
   const text = typed ?? current?.text ?? ''
   const dirty = typed !== null && text !== (base ?? '')
   function discard() {
-    sessionStorage.removeItem(draftKey)
-    sessionStorage.removeItem(draftKey + 'base')
+    localStorage.removeItem(draftKey)
+    localStorage.removeItem(draftKey + 'base')
     redraw(updated + 1)
   }
   async function preview(req: Request, key = '') {
@@ -201,6 +222,7 @@ function App() {
         req: { profile: w.selected, ...req, scope, generation: w.generation },
       })
       setReview({ req, result, key, generation: w.generation })
+      setName(req.name ?? '')
     } catch (e) {
       setError(String(e))
     } finally {
@@ -213,9 +235,9 @@ function App() {
     setError('')
     const { req, result, key } = review
     try {
-      await invoke('confirm', { token: result.token })
+      const undo = await invoke<number>('confirm', { token: result.token })
       if (key === 'compose') {
-        sessionStorage.removeItem(JSON.stringify(['compose', scope, w.selected]))
+        localStorage.removeItem(JSON.stringify(['compose', scope, w.selected, compact]))
         setReload(reload + 1)
       }
       if (key === 'file') discard()
@@ -224,13 +246,6 @@ function App() {
       setSelected([])
       setRevs([])
       setStyle('')
-      setMsg(
-        req.kind === 'duplicate'
-          ? 'Snapshot created'
-          : result.draft
-            ? 'Saved to draft'
-            : 'Saved and verified',
-      )
       if (req.kind === 'switch' || req.kind === 'undo') {
         reset(scope, req.kind === 'undo' && w.draft ? w.selected : 0)
         await refresh()
@@ -238,7 +253,41 @@ function App() {
         const latest = await invoke<Snapshot>('snapshot', { scope, profile: 0 })
         reset(scope, latest.workspace.profiles.at(-1)!.id)
       } else await refresh()
-      if (compact) close()
+      setToast({
+        text:
+          req.kind === 'duplicate'
+            ? 'Saved ' + req.name
+            : req.kind === 'undo'
+              ? 'Undone'
+              : result.draft
+                ? 'Saved in ' + person?.name
+                : 'Saved',
+        readers:
+          result.draft || req.kind === 'duplicate'
+            ? []
+            : agents.filter((a) => result.changes.some((c) => c.readers.includes(a))),
+        undo: req.kind === 'undo' ? 0 : undo,
+      })
+      if (compact) setTimeout(close, 900)
+    } catch (e) {
+      setError(String(e))
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+  /** Takes back what was just saved. The backend refuses when a file changed since. */
+  async function takeBack(id: number) {
+    if (busy || !w) return
+    setBusy(true)
+    setToast(undefined)
+    try {
+      const { token } = await invoke<Preview>('preview', {
+        req: { kind: 'undo', id, profile: w.selected, scope, generation: w.generation },
+      })
+      await invoke('confirm', { token })
+      await refresh()
+      setToast({ text: 'Undone' })
     } catch (e) {
       setError(String(e))
       await refresh()
@@ -251,7 +300,8 @@ function App() {
       await invoke('manage', { req: { scope, profile: w?.selected, generation: w?.generation, ...req } })
       setForm(undefined)
       setError('')
-      if (req.kind === 'archive' && req.profile === w?.selected) reset(scope)
+      if (req.kind === 'forget' && req.paths![0] === scope) reset()
+      else if (req.kind === 'archive' && req.profile === w?.selected) reset(scope)
       else await refresh()
     } catch (e) {
       setError(String(e))
@@ -275,8 +325,8 @@ function App() {
       if (e.key === 'Escape') {
         if (compact) close()
         else if (right && innerWidth < 1060) setRight(false)
-        else if (query) setView({ ...view, query: '' })
         else if (file) go({ file: '' })
+        else if (query) setView({ ...view, query: '' })
         else if (agent) go({ agent: null })
         else if (page !== 'overview') go({ page: 'overview' })
       }
@@ -285,7 +335,7 @@ function App() {
           e.preventDefault()
           void capture()
         }
-        if (e.key === 'k') {
+        if ((e.key === 'k' || e.key === 'f') && !compact) {
           e.preventDefault()
           setLeft(true)
           setTimeout(() => search.current?.select(), 20)
@@ -306,43 +356,57 @@ function App() {
   if (!data || !w)
     return (
       <div className="loading">
-        {error || 'Opening Relay…'}
+        {error || 'Opening Tackroom…'}
         {error && <button onClick={() => reset()}>Open Personal</button>}
       </div>
     )
   const { files, routes, alerts, styles } = data.inventory
   const entries = Object.entries(files)
-  const person = w.profiles.find((p) => p.id === w.selected)
   const prefix = person?.name ?? 'Project files'
+  const unsaved = (p: string) => {
+    const key = JSON.stringify([scope, w.selected, p]),
+      draft = localStorage.getItem(key)
+    return draft !== null && draft !== (JSON.parse(localStorage.getItem(key + 'base') ?? 'null') ?? '')
+  }
   const display = (p: string) => short(p, data, scope)
+  // Profiles stay out of sight until there is something to choose between.
+  const many = w.profiles.length > (scope ? 0 : 1)
+  const live = scope ? 'the project' : w.active_name
   const q = query.toLowerCase().trim()
-  const shown = entries
-    .filter(
-      ([p, v]) =>
-        (!agent || v.readers.includes(agent)) &&
-        (!q
-          ? page === 'overview' || page === v.kind
-          : [p, v.name, v.description, v.text, v.warning, ...v.aliases, ...v.readers]
-              .join(' ')
-              .toLowerCase()
-              .includes(q)),
-    )
+  const match = (v: Item) => q && (v.text ?? '').split('\n').find((line) => line.toLowerCase().includes(q))
+  const onPage = entries.filter(([p, v]) =>
+    !q
+      ? page === 'overview' || page === v.kind
+      : [p, v.name, v.description, v.text, v.warning, ...v.aliases, ...v.readers]
+          .join(' ')
+          .toLowerCase()
+          .includes(q),
+  )
+  const shown = onPage
+    .filter(([, v]) => !agent || v.readers.includes(agent))
     .sort(
       (a, b) =>
         Number(!!b[1].text) - Number(!!a[1].text) ||
         a[1].kind.localeCompare(b[1].kind) ||
         a[1].name.localeCompare(b[1].name),
     )
-  const chosen = file || focus || shown[0]?.[0]
+  const home = page === 'overview' && !agent && !q
+  const chosen = file || focus
   const item = files[chosen]
   const skills = entries.filter(([, v]) => v.kind === 'skill')
   const add = (p: string) => setSelected(toggle(selected, p))
   const open = (p: string) => go({ file: p })
-  const filter = (a: Agent) => go({ file: '', page: 'overview', agent: a === agent ? null : a })
-  const copy = (paths: string[], target?: Agent, p?: number) => {
-    setForm({ kind: 'copy', source: w.selected, paths, agent: target ?? 'Codex', profile: p ?? w.selected })
-    setError('')
-  }
+  const copy = (paths: string[], target: Agent, p = w.selected) =>
+    preview({ kind: 'copy', source: w.selected, paths, agent: target, profile: p })
+  const inUse = (p: string, v: Item) =>
+    v.kind === 'style' &&
+    [v.name, basename(p).replace(/\.md$/, '')].includes(data.inventory.active_style ?? '')
+  const reveal = (path: string) => invoke('reveal', { path }).catch((e) => setError(String(e)))
+  const clip = (value: string, done: string) =>
+    navigator.clipboard
+      .writeText(value)
+      .then(() => setToast({ text: done }))
+      .catch(() => setError('Select the text and press ⌘C.'))
   function endDrag(e: React.PointerEvent) {
     const from = drag.current
     if (!from || (!from.moving && Math.hypot(e.clientX - from.x, e.clientY - from.y) <= 5)) return
@@ -353,9 +417,9 @@ function App() {
       ?.closest<HTMLElement>('[data-agent],[data-profile]')
     if (!target) return
     const id = target.dataset.profile
-    copy(
+    void copy(
       selected.includes(from.path) ? selected : [from.path],
-      target.dataset.agent as Agent | undefined,
+      (target.dataset.agent as Agent | undefined) ?? files[from.path].readers[0],
       id ? Number(id) : undefined,
     )
   }
@@ -382,7 +446,7 @@ function App() {
     <div role="alert" className="error bar">
       <span>{error}</span>
       <i />
-      <button onClick={() => setError('')}>
+      <button aria-label="Close message" onClick={() => setError('')}>
         <X />
       </button>
     </div>
@@ -391,45 +455,43 @@ function App() {
     <Composer
       key={JSON.stringify([scope, w.selected, reload])}
       scope={scope}
-      agent={agent}
       compact={compact}
       data={data}
+      named={many}
       disabled={busy || !!w.recovery}
       review={(req) => preview(req, 'compose')}
     />
   )
-  const history = (
-    <>
-      {!file && w.groups.length > 0 && (
-        <details open>
-          <summary>Operations · {w.groups.length}</summary>
-          {w.groups.map((g) => (
-            <div key={g.id} className="bar row">
-              <History />
-              <b>{g.label}</b>
-              <i />
-              <small>{when(g.time)}</small>
-              <button onClick={() => preview({ kind: 'undo', id: g.id })}>Review undo</button>
-            </div>
-          ))}
-        </details>
-      )}
-      <div className="bar">
-        <h3>File revisions</h3>
-        <i />
-        {!!revs.length && (
-          <button className="primary" onClick={() => restore(revs)}>
-            Restore {revs.length} selected
+  const copyMenu = (paths: string[], label: string, className: string) => (
+    <Menu className={className} label={label}>
+      {agents.map((a) => {
+        const has = paths.every((p) => files[p]?.readers.includes(a))
+        return (
+          <button key={a} disabled={has && !many} onClick={() => copy(paths, a)}>
+            <Worker agent={a} />
+            {a}
+            <i />
+            {has && <small>Has it</small>}
           </button>
-        )}
-      </div>
-      {data.history
-        .filter((r) => !file || r.path === file)
-        .map((r) => (
-          <div className="row bar" key={r.id}>
+        )
+      })}
+    </Menu>
+  )
+  const undo = (id: number) => void preview({ kind: 'undo', id })
+  const newest = new Set<string>()
+  const changed = new Set(data.history.map((r) => r.path).filter((p, i, all) => all.indexOf(p) !== i))
+  const versions = data.history
+    .filter((r) => (file ? r.path === file : changed.has(r.path)))
+    .map((r) => {
+      const now = !newest.has(r.path)
+      newest.add(r.path)
+      return (
+        <div className="row bar" key={r.id}>
+          {!file && now && <span className="gap" />}
+          {!file && !now && (
             <input
               type="checkbox"
-              aria-label={'Select revision ' + r.id}
+              aria-label={'Pick ' + basename(r.path) + ' from ' + when(r.time)}
               checked={revs.some((x) => x.id === r.id)}
               onChange={() =>
                 setRevs(
@@ -439,144 +501,182 @@ function App() {
                 )
               }
             />
-            <button className="grow" onClick={() => restore([r])}>
-              <span className="stack">
-                <b>
-                  {basename(r.path)} · {r.source}
-                  {r.profile && ' · ' + r.profile}
-                  {r.deleted ? ' · absent' : ''}
-                </b>
-                <small>{display(r.path)}</small>
-              </span>
-              <i />
-              <small title={new Date(r.time * 1000).toLocaleString()}>{when(r.time)}</small>
-              <ChevronRight />
+          )}
+          <button className="grow entry" disabled={now} onClick={() => restore([r])}>
+            {!file && <b className="cut">{files[r.path]?.name ?? basename(r.path)}</b>}
+            <span className={file ? '' : 'muted'}>
+              {sources[r.source] ?? 'Saved here'}
+              {r.deleted && ' · no file'}
+              {many && r.profile && ' · ' + r.profile}
+            </span>
+            {!file && <small className="cut">{display(r.path)}</small>}
+            <i />
+            {now && <small className="tag">Current</small>}
+            <time title={new Date(r.time * 1000).toLocaleString()}>{when(r.time)}</time>
+            {now ? <span className="gap" /> : <ChevronRight />}
+          </button>
+        </div>
+      )
+    })
+  const history = (
+    <>
+      <div className="bar">
+        <h1>History</h1>
+        <i />
+        <button className="quiet" onClick={() => setForm({ kind: 'clear history' })}>
+          Clear history…
+        </button>
+      </div>
+      {w.groups.length ? (
+        <Saves list={w.groups} undo={undo} busy={busy} />
+      ) : (
+        <p>Nothing saved here yet. Every change you make in Tackroom shows up here, with an Undo.</p>
+      )}
+      <details hidden={!versions.length}>
+        <summary>Older versions of each file · {versions.length - changed.size}</summary>
+        {!!revs.length && (
+          <div className="bar">
+            <button className="primary" onClick={() => restore(revs)}>
+              Restore {plural(revs.length, 'file')}…
             </button>
           </div>
-        ))}
-      {!data.history.some((r) => !file || r.path === file) && <p>No revisions recorded here yet.</p>}
+        )}
+        <div className="rows">{versions}</div>
+      </details>
     </>
   )
   const change = w.changes.find((c) => c.path === file || c.path + '/SKILL.md' === file)
   const editor = current && (
     <>
       <div className="bar">
-        <button title="Back to files" onClick={() => go({ file: '' })}>
+        <button aria-label="Back to the list" onClick={() => go({ file: '' })}>
           <ArrowLeft />
         </button>
-        <h1>{current.name}</h1>
+        <h1 className="cut">{current.name}</h1>
+        <Readers list={current.readers} />
+        {inUse(file, current) && <small className="tag">In use</small>}
         <i />
-        <button
-          onClick={async () => {
-            try {
-              await navigator.clipboard.writeText(text)
-              setMsg('Copied')
-            } catch {
-              document.querySelector('textarea')?.select()
-            }
-          }}
-        >
-          <Copy />
-          Copy
+        <button title="Show in Finder" aria-label="Show in Finder" onClick={() => reveal(file)}>
+          <FolderSearch />
         </button>
-        {current.kind === 'skill' ? (
-          <button className="primary" onClick={() => copy([file])}>
-            Copy to…
+        <button title="Copy text" aria-label="Copy text" onClick={() => clip(text, 'Text copied')}>
+          <Copy />
+        </button>
+        {current.kind === 'skill' && copyMenu([file], 'Copy to…', 'secondary')}
+        {!current.locked && (
+          <button className="primary" disabled={!dirty || busy} onClick={saveFile}>
+            Review <kbd>⌘↩</kbd>
           </button>
-        ) : (
-          !current.locked && (
-            <button className="primary" disabled={!dirty || busy} onClick={saveFile}>
-              Review ⌘↩
-            </button>
-          )
         )}
       </div>
-      <code>{display(file)}</code>
-      <div className="tabs">
-        {['Source', 'Diff', 'History'].map((t) => (
+      <div className="bar tabs">
+        {['Text', 'Changes', 'Versions'].map((t) => (
           <button key={t} aria-pressed={tab === t} onClick={() => setTab(t)}>
             {t}
           </button>
         ))}
         <i />
-        {dirty && <button onClick={discard}>Discard edits</button>}
+        {dirty ? (
+          <button onClick={discard}>Drop my edits</button>
+        ) : (
+          <small className="cut" title={file}>
+            {display(file)}
+          </small>
+        )}
       </div>
+      {current.locked && (
+        <p className="locked">
+          <Lock /> <b>Read-only here.</b> {current.locked}
+        </p>
+      )}
       {dirty && base !== current.text && (
-        <div className="warn">
-          The saved copy changed. Compare both versions in Diff before continuing.{' '}
+        <div className="note warn">
+          This file changed in another app while you were editing. Compare both under Changes.{' '}
           <button
+            className="secondary"
             onClick={() => {
-              sessionStorage.setItem(draftKey + 'base', JSON.stringify(current.text))
+              localStorage.setItem(draftKey + 'base', JSON.stringify(current.text))
               redraw(updated + 1)
             }}
           >
-            Use latest as base
+            Keep my edits
           </button>
         </div>
       )}
-      {current.warning && <p className="warn">{current.warning}</p>}
+      {current.warning && (
+        <p className="note warn">
+          <AlertCircle /> {current.warning}
+        </p>
+      )}
       <textarea
-        hidden={tab !== 'Source'}
+        hidden={tab !== 'Text'}
         spellCheck={false}
-        aria-label="File source"
+        aria-label="File text"
         className="source"
         value={text}
-        readOnly={current.locked}
+        readOnly={!!current.locked}
         placeholder="Write an instruction…"
         onChange={(e) => {
-          if (typed === null) sessionStorage.setItem(draftKey + 'base', JSON.stringify(current.text))
-          sessionStorage.setItem(draftKey, e.target.value)
+          if (typed === null) localStorage.setItem(draftKey + 'base', JSON.stringify(current.text))
+          localStorage.setItem(draftKey, e.target.value)
           redraw(updated + 1)
         }}
       />
-      {tab === 'Diff' &&
+      {tab === 'Changes' &&
         (dirty ? (
           <Comparison edit={{ path: file, before: current.text, after: text }} />
         ) : change ? (
-          <Difference change={change} />
+          <Difference change={change} display={display} />
         ) : (
-          <p>No differences. Edit the source or select a revision in History.</p>
+          <p>No unsaved changes.</p>
         ))}
-      {tab === 'History' && history}
+      {tab === 'Versions' &&
+        (versions.length ? <div className="rows">{versions}</div> : <p>No other versions yet.</p>)}
     </>
   )
   const compare = (
     <>
       <div className="bar wrap">
         <h1>{prefix}</h1>
-        <small>vs {scope ? 'project' : w.active_name}</small>
+        <small>compared with {live}</small>
         <i />
         {!scope && (
           <button className="primary" onClick={() => preview({ kind: 'switch' })}>
-            Try profile
+            Switch to this…
           </button>
         )}
       </div>
-      <div className="bar wrap">
-        <button onClick={() => setSelected(selected.length ? [] : w.changes.map((c) => c.path))}>
-          {selected.length ? 'Clear' : 'Select all'}
-        </button>
-        <small>{selected.length} selected</small>
-        <i />
-        <button disabled={!selected.length} onClick={() => preview({ kind: 'import', paths: selected })}>
-          Use disk in draft
-        </button>
-        <button
-          disabled={!selected.length}
-          className="secondary"
-          onClick={() => preview({ kind: 'promote', paths: selected })}
-        >
-          {scope ? 'Restore' : 'Promote'} selected
-        </button>
-      </div>
-      {!w.changes.length && <p>This snapshot matches the managed files on disk.</p>}
+      {w.changes.length ? (
+        <div className="bar wrap">
+          <button onClick={() => setSelected(selected.length ? [] : w.changes.map((c) => c.path))}>
+            {selected.length ? 'Pick none' : 'Pick all'}
+          </button>
+          <i />
+          <button
+            className="secondary"
+            disabled={!selected.length}
+            onClick={() => preview({ kind: 'import', paths: selected })}
+          >
+            Take from {live}
+          </button>
+          <button
+            className="secondary"
+            disabled={!selected.length}
+            onClick={() => preview({ kind: 'promote', paths: selected })}
+          >
+            Copy to {live}
+          </button>
+        </div>
+      ) : (
+        <p>No differences. Edit a file here and it shows up.</p>
+      )}
       {w.changes.map((c) => (
         <div key={c.path}>
           <label>
             <input type="checkbox" checked={selected.includes(c.path)} onChange={() => add(c.path)} />
             {basename(c.path)}
           </label>
-          <Difference change={c} />
+          <Difference change={c} display={display} />
         </div>
       ))}
     </>
@@ -585,87 +685,71 @@ function App() {
   const list = (
     <>
       <div className="bar wrap">
-        <h1>{q ? 'Search results' : (agent ?? labels[page])}</h1>
-        <small>{plural(shown.length, 'file')}</small>
+        <h1>{q ? 'Results' : page === 'overview' ? agent : labels[page]}</h1>
+        <small>
+          {plural(shown.length, page === 'skill' && !q ? 'skill' : page === 'style' && !q ? 'style' : 'file')}
+        </small>
         <i />
         {page === 'style' && (
-          <button className="secondary" onClick={() => setForm({ kind: 'style' })}>
-            <Plus />
-            New style
-          </button>
-        )}
-        {w.draft && (
-          <button className="secondary" onClick={() => go({ page: 'compare', query: '', agent: null })}>
-            <GitCompareArrows />
-            Compare · {w.changes.length}
-          </button>
+          <>
+            <small>Switch with /output-style in Claude Code</small>
+            <button className="secondary" onClick={() => setForm({ kind: 'style' })}>
+              <Plus />
+              New style
+            </button>
+          </>
         )}
         {selected.length > 0 && (
-          <button className="primary" onClick={() => copy(selected)}>
-            Copy {selected.length} to…
-          </button>
+          <>
+            <button className="quiet" onClick={() => setSelected([])}>
+              Clear
+            </button>
+            {copyMenu(selected, 'Copy ' + selected.length + ' to…', 'primary')}
+          </>
         )}
       </div>
-      <div className="filters">
+      <div className="filters chips" hidden={page === 'style' && !q}>
         {agents.map((a) => (
           <button
             key={a}
+            className={'chip c' + agents.indexOf(a)}
             aria-pressed={a === agent}
             data-agent={a}
-            onClick={() => go({ agent: a === agent ? null : a })}
+            onClick={() =>
+              q ? setView({ ...view, agent: a === agent ? null : a }) : go({ agent: a === agent ? null : a })
+            }
           >
-            <Worker agent={a} />
+            <Worker agent={a} size={17} />
             {a}
-            <small>{entries.filter(([, v]) => v.readers.includes(a)).length}</small>
+            {a === agent ? (
+              <Check />
+            ) : (
+              <small>{onPage.filter(([, v]) => v.readers.includes(a)).length}</small>
+            )}
           </button>
         ))}
-      </div>
-      {(alerts.length > 0 || shown.some(([, v]) => v.warning)) && (
-        <details className="issues">
-          <summary>
-            Review {alerts.length + shown.filter(([, v]) => v.warning).length} discovery notes
-          </summary>
-          {alerts.map((a) => (
-            <code key={a}>{a}</code>
-          ))}
-          {shown
-            .filter(([, v]) => v.warning)
-            .map(([p, v]) => (
-              <button key={p} onClick={() => open(p)}>
-                {display(p)} · {v.warning}
-              </button>
-            ))}
-          <button onClick={() => refresh()}>
-            <RefreshCw />
-            Rescan
-          </button>
-        </details>
-      )}
-      <div className="bar columns">
-        <small>File</small>
-        <i />
-        <small>Readers</small>
-        <small>Modified</small>
       </div>
       <div className="rows">
         {shown.map(([p, v], index) => {
           const Icon = icons[v.kind]
+          const line = match(v)
+          const hit = q && line ? line.toLowerCase().indexOf(q) : -1
+          const from = Math.max(0, hit - 30)
           return (
             <div
               key={p}
-              className={'row bar ' + (chosen === p ? 'on' : '')}
+              className={'row bar ' + (focus === p ? 'on ' : '') + (selected.includes(p) ? 'picked' : '')}
               data-skill={v.kind === 'skill' || undefined}
               onClick={() => setFocus(p)}
             >
-              {v.kind === 'skill' ? (
+              <Icon />
+              {v.kind === 'skill' && (
                 <input
                   aria-label={'Select ' + v.name}
                   type="checkbox"
                   checked={selected.includes(p)}
                   onChange={() => add(p)}
                 />
-              ) : (
-                <Icon />
               )}
               <button
                 className="grow entry"
@@ -677,14 +761,14 @@ function App() {
                   e.currentTarget.setPointerCapture(e.pointerId)
                 }}
                 onPointerMove={(e) => {
-                  const from = drag.current
+                  const start = drag.current
                   if (
-                    from &&
+                    start &&
                     e.currentTarget.hasPointerCapture(e.pointerId) &&
-                    !from.moving &&
-                    Math.hypot(e.clientX - from.x, e.clientY - from.y) > 5
+                    !start.moving &&
+                    Math.hypot(e.clientX - start.x, e.clientY - start.y) > 5
                   ) {
-                    from.moving = true
+                    start.moving = true
                     setDragging(true)
                   }
                 }}
@@ -700,9 +784,9 @@ function App() {
                 onKeyDown={(e) => {
                   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                     e.preventDefault()
-                    document
-                      .querySelectorAll<HTMLButtonElement>('.entry')
-                      [index + (e.key === 'ArrowDown' ? 1 : -1)]?.focus()
+                    const next = index + (e.key === 'ArrowDown' ? 1 : -1)
+                    if (next < 0) search.current?.focus()
+                    else document.querySelectorAll<HTMLButtonElement>('.entry')[next]?.focus()
                   }
                   if (e.key === ' ') {
                     e.preventDefault()
@@ -711,16 +795,35 @@ function App() {
                   }
                 }}
               >
-                <span className="stack">
-                  <b>
-                    {v.name}
-                    {v.warning && <AlertCircle className="warn" />}
-                  </b>
-                  <small title={p}>{display(v.path)}</small>
-                </span>
+                <b className="cut">{v.name}</b>
+                {unsaved(p) && <small className="tag warm">Unsaved</small>}
+                {inUse(p, v) && <small className="tag">In use</small>}
+                {v.text === null && <small className="tag">Not created yet</small>}
+                {hit >= 0 && line ? (
+                  <small className="cut hit">
+                    {from > 0 && '…'}
+                    {line.slice(from, hit)}
+                    <mark>{line.slice(hit, hit + q.length)}</mark>
+                    {line.slice(hit + q.length)}
+                  </small>
+                ) : (
+                  <small className="cut" title={p}>
+                    {v.kind === 'instruction' || !v.description ? display(v.path) : v.description}
+                  </small>
+                )}
                 <i />
-                <Readers list={v.readers} />
-                <time>{v.modified ? when(v.modified) : v.text === null ? 'New' : 'Draft'}</time>
+                {v.warning && (
+                  <span title={v.warning}>
+                    <AlertCircle className="warn" />
+                  </span>
+                )}
+                {v.locked && (
+                  <span title={'Read-only here. ' + v.locked}>
+                    <Lock />
+                  </span>
+                )}
+                <Readers list={v.readers} slots />
+                <time>{v.modified ? when(v.modified) : ''}</time>
               </button>
             </div>
           )
@@ -728,12 +831,12 @@ function App() {
         {!shown.length && (
           <p>
             {q
-              ? 'No matching files.'
+              ? 'Nothing found for “' + query.trim() + '”.'
               : page === 'skill'
-                ? 'No SKILL.md files found in this scope.'
+                ? 'No skills here yet. A skill is a folder with a SKILL.md file.'
                 : page === 'style'
-                  ? 'Create an output style for Claude Code.'
-                  : 'No files in this view.'}
+                  ? 'No output styles yet. They change how Claude Code answers.'
+                  : 'Nothing here.'}
           </p>
         )}
       </div>
@@ -742,84 +845,71 @@ function App() {
   const inspector = (
     <aside className="inspector">
       <div className="bar">
-        <h2>Inspector</h2>
+        <h2>Details</h2>
         <i />
-        <button aria-label="Close inspector" onClick={() => setRight(false)}>
+        <button aria-label="Close details" onClick={() => setRight(false)}>
           <X />
         </button>
       </div>
       {item ? (
         <>
           <div>
-            <h3>{kinds[item.kind]}</h3>
             <b>{item.name}</b>
-            <p>{item.description}</p>
+            {item.description && <p>{item.description}</p>}
           </div>
           <div>
-            <h3>Resolved location</h3>
+            <h3>Location</h3>
             <code title={chosen}>{display(chosen)}</code>
-            <button
-              onClick={() =>
-                navigator.clipboard
-                  .writeText(chosen)
-                  .then(() => setMsg('Path copied'))
-                  .catch(() => setError('Select the path and press ⌘C.'))
-              }
-            >
-              <Copy />
-              Copy path
-            </button>
+            <div className="bar wrap">
+              <button className="secondary" onClick={() => reveal(chosen)}>
+                Show in Finder
+              </button>
+              <button className="secondary" onClick={() => clip(chosen, 'Path copied')}>
+                Copy path
+              </button>
+            </div>
           </div>
           <div>
-            <h3>Likely readers</h3>
-            {item.readers.map((a) => (
-              <details key={a} open={a === agent}>
-                <summary>
-                  <Worker agent={a} size={16} /> {a}
-                </summary>
-                {[item.path, ...item.aliases]
-                  .filter((p) => routes[p]?.includes(a))
-                  .map((p) => (
-                    <code key={p}>{p === chosen ? chosen : display(p) + ' → ' + display(chosen)}</code>
-                  ))}
-                <button onClick={() => filter(a)}>
-                  Filter files <ArrowRight />
+            <h3>Read by</h3>
+            {item.readers.map((a) => {
+              const via = [item.path, ...item.aliases].filter((p) => p !== chosen && routes[p]?.includes(a))
+              const through = a === 'Claude Code' && !routes[chosen]?.includes(a) ? item.imported_by : []
+              return (
+                <button
+                  key={a}
+                  className="line"
+                  onClick={() => go({ file: '', page: 'overview', agent: a, query: '' })}
+                >
+                  <Worker agent={a} size={18} />
+                  <span>{a}</span>
+                  <small className="cut" title={[...via, ...through].join('\n')}>
+                    {[...via, ...through].map((p) => 'through ' + display(p)).join(', ')}
+                  </small>
                 </button>
-              </details>
-            ))}
-            {!item.readers.length && <p>No current readers</p>}
+              )
+            })}
+            {!item.readers.length && <p>No tool reads this file.</p>}
           </div>
-          {item.warning && (
-            <div className="warn">
-              {item.warning}
-              <button onClick={() => refresh()}>Rescan</button>
+          {item.locked && (
+            <div>
+              <h3>Read-only here</h3>
+              <p>{item.locked}</p>
             </div>
           )}
-          <details>
-            <summary>
-              <Network /> Relationships
-            </summary>
-            {[item.path, ...item.aliases].map((p) => (
-              <div key={p}>
-                <small>{routes[p]?.join(' · ')}</small>
-                <code>{p}</code>
-              </div>
-            ))}
-            <p>Paths are observed locally. Readers depend on the client and session.</p>
-          </details>
-          {item.kind === 'skill' && (
-            <button className="secondary" onClick={() => copy([chosen])}>
-              <Copy /> Copy to…
-            </button>
+          {item.warning && (
+            <div>
+              <h3>Needs a look</h3>
+              <p className="warn">{item.warning}</p>
+            </div>
           )}
           {!file && (
             <button className="secondary" onClick={() => open(chosen)}>
-              Open source <ArrowRight />
+              Open <ArrowRight />
             </button>
           )}
         </>
       ) : (
-        <p>Select a file to trace its readers.</p>
+        <p>Pick a file to see where it is and which tools read it.</p>
       )}
     </aside>
   )
@@ -835,12 +925,12 @@ function App() {
           <span className="letter">{p.name[0]}</span>
           <span className="cut">{p.name}</span>
           <i />
-          <small className={p.id === w.active ? 'good' : ''}>
-            {p.id === w.active ? 'Active' : scope ? 'Saved' : 'Draft'}
+          <small className={p.id === w.active ? 'live' : ''}>
+            {p.id === w.active ? 'In use' : scope ? 'Saved' : 'Draft'}
           </small>
         </button>
         <button
-          aria-label={'Manage ' + p.name}
+          aria-label={'Rename or archive ' + p.name}
           onClick={() => setForm({ kind: 'rename', name: p.name, profile: p.id })}
         >
           <Ellipsis />
@@ -849,10 +939,10 @@ function App() {
     ))
   const navigation = (
     <>
-      <button title="Toggle sidebar" onClick={() => setLeft(!left)}>
+      <button title="Show or hide the sidebar" onClick={() => setLeft(!left)}>
         <PanelLeft />
       </button>
-      {left && <strong data-tauri-drag-region>Relay</strong>}
+      {left && <strong data-tauri-drag-region>Tackroom</strong>}
       <button title="Back" disabled={!back.length} onClick={() => go(back.at(-1)!, -1)}>
         <ArrowLeft />
       </button>
@@ -871,20 +961,32 @@ function App() {
         <Search />
         <input
           placeholder="Search"
+          aria-label="Search"
           value={query}
           ref={search}
+          onKeyDown={(e) => {
+            if (!q) return
+            if (e.key === 'Enter' && shown.length) {
+              e.preventDefault()
+              open(shown[0][0])
+            }
+            if (e.key === 'ArrowDown') {
+              e.preventDefault()
+              document.querySelector<HTMLButtonElement>('.rows .entry')?.focus()
+            }
+          }}
           onChange={(e) => {
-            setView({ ...view, file: '', page: 'overview', agent: null, query: e.target.value })
-            setFocus('')
-            setSelected([])
+            const next: View = { ...view, file: '', page: 'overview', agent: null, query: e.target.value }
+            if (query) setView(next)
+            else go(next)
           }}
         />
         {query ? (
-          <button onClick={() => setView({ ...view, query: '' })}>
+          <button aria-label="Clear search" onClick={() => setView({ ...view, query: '' })}>
             <X />
           </button>
         ) : (
-          <small>⌘K</small>
+          <kbd>⌘K</kbd>
         )}
       </div>
       <nav>
@@ -893,99 +995,122 @@ function App() {
           return (
             <button
               key={k}
-              aria-pressed={page === k && !query}
+              aria-pressed={page === k && !query && !(k === 'overview' && !!agent)}
               onClick={() => go({ page: k, query: '', agent: null, file: '' })}
             >
               <Icon />
               {labels[k]}
               <i />
-              <small>
-                {k === 'overview'
-                  ? entries.length
-                  : k === 'history'
-                    ? data.history.length
-                    : entries.filter(([, v]) => v.kind === k).length}
-              </small>
+              {k in kinds && <small>{entries.filter(([, v]) => v.kind === k).length}</small>}
             </button>
           )
         })}
       </nav>
-      <div className="bar sectiontitle">
-        {scope ? 'Snapshots' : 'Profiles'}
-        <i />
-        <button title="Duplicate profile" aria-label="Duplicate profile" onClick={duplicate}>
-          <Plus />
-        </button>
-      </div>
-      {scope && (
-        <button aria-pressed={!w.draft} onClick={() => reset(scope)}>
-          Project files
-        </button>
-      )}
-      {profileRows}
-      {w.draft && (
-        <button
-          onClick={() => go({ file: '', query: '', page: 'compare', agent: null })}
-          aria-pressed={page === 'compare'}
-        >
-          <GitCompareArrows />
-          Compare
-          <i />
-          {w.changes.length}
-        </button>
-      )}
-      {w.profiles.some((p) => p.archived) && (
-        <details>
-          <summary>Archived</summary>
-          {w.profiles
-            .filter((p) => p.archived)
-            .map((p) => (
-              <button key={p.id} onClick={() => manage({ kind: 'restore profile', profile: p.id })}>
-                Restore {p.name}
-              </button>
-            ))}
-        </details>
-      )}
-      <div className="bar sectiontitle">Locations</div>
+      <div className="bar sectiontitle">Places</div>
       <button aria-current={!scope ? 'location' : undefined} onClick={() => reset()}>
         <UserRound />
         Personal
       </button>
       {data.recent.map((p) => (
-        <button
-          key={p}
-          title={p}
-          aria-current={p === scope ? 'location' : undefined}
-          onClick={() => reset(p)}
-        >
-          <FolderOpen />
-          <span className="cut">{basename(p)}</span>
-        </button>
+        <div className="bar navrow" key={p}>
+          <button
+            className="grow"
+            title={p}
+            aria-current={p === scope ? 'location' : undefined}
+            onClick={() => reset(p)}
+          >
+            <FolderOpen />
+            <span className="cut">{basename(p)}</span>
+          </button>
+          <button
+            className="remove"
+            title="Remove from this list. Its files stay."
+            aria-label={'Remove ' + basename(p) + ' from the list'}
+            onClick={() => manage({ kind: 'forget', paths: [p] })}
+          >
+            <X />
+          </button>
+        </div>
       ))}
-      <button onClick={project}>
-        <FolderOpen />
+      <button className="quiet" onClick={project}>
+        <Plus />
         Open project…
       </button>
+      {many && (
+        <>
+          <div className="bar sectiontitle">
+            {scope ? 'Snapshots' : 'Profiles'}
+            <i />
+            <button
+              title={scope ? 'Save a snapshot…' : 'New profile…'}
+              aria-label={scope ? 'Save a snapshot' : 'New profile'}
+              onClick={duplicate}
+            >
+              <Plus />
+            </button>
+          </div>
+          {scope && (
+            <button aria-pressed={!w.draft} onClick={() => reset(scope)}>
+              Project files
+            </button>
+          )}
+          {profileRows}
+          {w.draft && (
+            <button
+              onClick={() => go({ file: '', query: '', page: 'compare', agent: null })}
+              aria-pressed={page === 'compare'}
+            >
+              <GitCompareArrows />
+              Differences
+              <i />
+              <small>{w.changes.length}</small>
+            </button>
+          )}
+          {w.profiles.some((p) => p.archived) && (
+            <details>
+              <summary>Archived</summary>
+              {w.profiles
+                .filter((p) => p.archived)
+                .map((p) => (
+                  <button key={p.id} onClick={() => manage({ kind: 'restore profile', profile: p.id })}>
+                    Bring back {p.name}
+                  </button>
+                ))}
+            </details>
+          )}
+        </>
+      )}
       <i />
-      <button className="shortcut" onClick={capture}>
+      {!many && (
+        <button className="quiet" onClick={duplicate}>
+          <GitCompareArrows />
+          {scope ? 'Save a snapshot…' : 'New profile…'}
+        </button>
+      )}
+      <button className="quiet" onClick={capture}>
         <SquarePen />
-        Quick capture
+        Quick rule
         <i />
-        <small>{data.shortcut ? '⇧⌘Space' : '⌘N'}</small>
+        <kbd>{data.shortcut ? '⇧⌘Space' : '⌘N'}</kbd>
       </button>
     </aside>
   )
   const result = review?.result
+  const again = (part: Partial<Request>) => preview({ ...review!.req, ...part }, review!.key)
   const modal =
     review && result ? (
       <Modal
         busy={busy}
         title={
           review.req.kind === 'duplicate'
-            ? 'Snapshot coverage'
+            ? 'What will be saved'
             : review.req.kind === 'switch'
-              ? 'Review profile switch'
-              : 'Review changes'
+              ? 'Switch to ' + prefix
+              : review.req.kind === 'copy'
+                ? 'Copy to ' + review.req.agent
+                : review.req.kind === 'undo'
+                  ? 'Undo this change'
+                  : 'Review changes'
         }
         close={() => {
           setReview(undefined)
@@ -993,61 +1118,115 @@ function App() {
         }}
       >
         <div className="flow">
-          <b>
-            {plural(result.changes.length, 'destination')} ·{' '}
-            {size(result.changes.reduce((n, c) => n + c.bytes, 0))}
-          </b>
           <p>
             {review.req.kind === 'duplicate'
-              ? 'Save ' + review.req.name + ' in Relay only.'
+              ? plural(result.changes.length, 'file') +
+                ' · ' +
+                size(result.changes.reduce((n, c) => n + c.bytes, 0)) +
+                '. Kept in Tackroom as ' +
+                review.req.name +
+                '. Your own files stay as they are.'
               : result.draft
-                ? 'Draft in ' +
+                ? 'Only changes ' +
                   w.profiles.find((p) => p.id === result.draft)?.name +
-                  ' · no harness files will change.'
-                : 'Writes to ' +
-                  (scope || (review.req.kind === 'switch' ? prefix : w.active_name)) +
-                  ' · Relay backs up the previous contents. Start fresh sessions to load changes.'}
+                  '. Your tools see it after you switch to it.'
+                : 'Changes ' +
+                  plural(result.changes.length, review.req.kind === 'copy' ? 'folder' : 'file') +
+                  '. You can undo it. New sessions pick it up.'}
           </p>
           {w.generation !== review.generation && (
-            <p className="warn">Another window saved changes. Go back and review again.</p>
+            <p className="note warn">Something else was saved in the meantime. Go back and review again.</p>
           )}
-          {result.notes.some((n) => n.startsWith('Already available')) && review.req.paths?.length === 1 && (
-            <button
-              className="secondary"
-              onClick={() => {
-                setReview(undefined)
-                setForm(undefined)
-                open(review.req.paths![0])
-              }}
-            >
-              Open source
-            </button>
-          )}
-          {result.notes.map((n, i) => (
-            <p key={i} className={/Blocked|Unresolved|Shared/.test(n) ? 'warn' : ''}>
-              {n}
+          {result.blocks.map((n) => (
+            <p key={n} className="note warn">
+              <AlertCircle /> {n}
             </p>
           ))}
+          {result.notes.map((n, i) => (
+            <p key={i} className={n.startsWith('Check') ? 'warn' : ''}>
+              {n.replaceAll(data.home, '~')}
+            </p>
+          ))}
+          {review.req.kind === 'copy' && (
+            <details className="options" open={result.blocks.length > 0 || undefined}>
+              <summary>Options</summary>
+              {review.req.paths!.length === 1 && (
+                <label>
+                  New name
+                  <input
+                    type="text"
+                    value={name}
+                    placeholder={files[review.req.paths![0]]?.name}
+                    onChange={(e) => setName(e.target.value)}
+                  />
+                  {name !== (review.req.name ?? '') && (
+                    <button className="secondary" onClick={() => again({ name })}>
+                      Use name
+                    </button>
+                  )}
+                </label>
+              )}
+              <label>
+                <input
+                  type="checkbox"
+                  checked={!!review.req.replace}
+                  onChange={(e) => again({ replace: e.target.checked })}
+                />
+                Replace a skill that is already there
+              </label>
+              {!w.draft && review.req.agent === 'Codex' && !result.draft && (
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={!!review.req.link}
+                    onChange={(e) => again({ link: e.target.checked })}
+                  />
+                  Share one copy by link, so an edit reaches both
+                </label>
+              )}
+              {many && (
+                <label>
+                  Save in
+                  <select
+                    value={review.req.profile}
+                    onChange={(e) => again({ profile: Number(e.target.value), link: false })}
+                  >
+                    {scope && <option value={0}>Project files</option>}
+                    {w.profiles
+                      .filter((p) => !p.archived)
+                      .map((p) => (
+                        <option value={p.id} key={p.id}>
+                          {p.name}
+                          {p.id === w.active ? ' · in use' : ' · draft'}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              )}
+            </details>
+          )}
           {result.changes.map((c) =>
             review.req.kind === 'duplicate' ? (
               <code key={c.path}>
-                {display(c.path)} · {c.bytes ? c.bytes + ' B' : 'empty or absent'}
+                {display(c.path)} · {c.bytes ? size(c.bytes) : 'no file yet'}
               </code>
             ) : (
-              <Difference key={c.path} change={c} />
+              <Difference key={c.path} change={c} display={display} />
             ),
           )}
-          {result.changes.some((c) => c.conflict) && (
-            <button
-              className="secondary"
-              onClick={() => preview({ ...review.req, replace: !review.req.replace }, review.key)}
-            >
-              {review.req.replace
-                ? '✓ Replacement acknowledged'
-                : 'Resolve conflicts using the After versions'}
-            </button>
+          {review.req.kind !== 'copy' && result.changes.some((c) => c.conflict) && (
+            <label>
+              <input
+                type="checkbox"
+                checked={!!review.req.replace}
+                onChange={(e) => again({ replace: e.target.checked })}
+              />
+              Use the new version for the files that changed in both places
+            </label>
           )}
-          {!result.changes.length && result.blocked && !result.notes.length && <p>Nothing to change.</p>}
+          {!result.changes.length && result.blocked && !result.notes.length && !result.blocks.length && (
+            <p>Nothing to change.</p>
+          )}
         </div>
         {err}
         <footer>
@@ -1063,19 +1242,26 @@ function App() {
           <i />
           <button
             className="primary"
-            disabled={busy || result.blocked || w.generation !== review.generation}
+            disabled={
+              busy ||
+              result.blocked ||
+              w.generation !== review.generation ||
+              (review.req.kind === 'copy' && name !== (review.req.name ?? ''))
+            }
             onClick={confirm}
           >
-            <Check />
             {busy
               ? 'Saving…'
               : review.req.kind === 'duplicate'
-                ? 'Create snapshot'
+                ? 'Save ' + review.req.name
                 : review.req.kind === 'switch'
-                  ? 'Activate ' + prefix
-                  : result.draft
-                    ? 'Save draft'
-                    : 'Apply changes'}
+                  ? 'Switch'
+                  : review.req.kind === 'undo'
+                    ? 'Undo'
+                    : result.draft
+                      ? 'Save draft'
+                      : 'Apply changes'}{' '}
+            <kbd>⌘↩</kbd>
           </button>
         </footer>
       </Modal>
@@ -1084,10 +1270,10 @@ function App() {
         title={
           (
             {
-              duplicate: scope ? 'New snapshot' : 'Duplicate profile',
-              rename: 'Manage profile',
+              duplicate: scope ? 'Save a snapshot' : 'New profile',
+              rename: 'Rename or archive',
               style: 'New output style',
-              copy: 'Copy to…',
+              'clear history': 'Clear history?',
             } as Record<string, string>
           )[form.kind]
         }
@@ -1097,110 +1283,59 @@ function App() {
         }}
       >
         <div className="flow">
-          {form.kind === 'copy' && (
-            <>
-              <b>
-                {plural(form.paths!.length, 'skill')} · {size(w.storage)} used locally
-              </b>
-              <label>
-                Harness{' '}
-                <select
-                  value={form.agent}
-                  onChange={(e) => setForm({ ...form, agent: e.target.value as Agent, link: false })}
-                >
-                  {agents.map((a) => (
-                    <option key={a}>{a}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Destination{' '}
-                <select
-                  value={form.profile}
-                  onChange={(e) => setForm({ ...form, profile: Number(e.target.value), link: false })}
-                >
-                  {scope && <option value={0}>Project files</option>}
-                  {w.profiles
-                    .filter((p) => !p.archived)
-                    .map((p) => (
-                      <option value={p.id} key={p.id}>
-                        {p.name}
-                        {p.id === w.active ? ' · active' : ' · draft'}
-                      </option>
-                    ))}
-                </select>
-              </label>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={!!form.replace}
-                  onChange={(e) => setForm({ ...form, replace: e.target.checked })}
-                />{' '}
-                Review replacement of existing skills
-              </label>
-              {!w.draft && form.agent === 'Codex' && (!form.profile || form.profile === w.active) && (
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={!!form.link}
-                    onChange={(e) => setForm({ ...form, link: e.target.checked })}
-                  />{' '}
-                  Share by link instead of copying
-                </label>
-              )}
-            </>
-          )}
-          {form.kind !== 'copy' || form.paths?.length === 1 ? (
+          {form.kind === 'clear history' ? (
+            <p>
+              Deletes every saved version and every Undo, for Personal and all projects, and frees{' '}
+              {size(w.storage)}. Your files stay as they are. You can't take this back.
+            </p>
+          ) : (
             <input
               type="text"
-              placeholder={
-                form.kind === 'copy'
-                  ? 'New skill name (optional)'
-                  : form.kind === 'style'
-                    ? 'Style name'
-                    : 'Profile name'
-              }
+              aria-label="Name"
+              placeholder={form.kind === 'style' ? 'Style name' : 'Name'}
               value={form.name ?? ''}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
             />
-          ) : null}
+          )}
           {form.kind === 'style' && (
             <>
               <textarea
                 value={style}
+                aria-label="Style text"
                 onChange={(e) => setStyle(e.target.value)}
-                placeholder="How should Claude respond?"
+                placeholder="How should Claude answer?"
               />
               <label>
                 <input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} /> Keep
-                Claude’s coding instructions
+                Claude's own coding instructions
               </label>
             </>
           )}
           {form.kind === 'duplicate' && (
             <>
               <p>
-                Includes managed instructions, rules and output styles in {prefix}. Choose any additional
-                owned skills below. Links stay shared.
+                {scope
+                  ? 'Saves how the project files are now, so you can compare or go back later.'
+                  : 'A second set of rules to try things in. Your tools keep using ' +
+                    w.active_name +
+                    ' until you switch.'}{' '}
+                Instructions, rules and output styles are always in it. Pick the skills to add.
               </p>
-              {skills.map(([p, v]) => (
-                <label key={p} title={p}>
-                  <input
-                    type="checkbox"
-                    disabled={v.path !== p || !!v.aliases.length}
-                    checked={form.paths?.includes(p)}
-                    onChange={() => setForm({ ...form, paths: toggle(form.paths!, p) })}
-                  />
-                  {v.name}{' '}
-                  <small>{v.path !== p || v.aliases.length ? 'Shared · excluded' : display(p)}</small>
-                </label>
-              ))}
+              {skills.map(([p, v]) => {
+                const shared = v.path !== p || v.aliases.length > 0
+                return (
+                  <label key={p} title={p}>
+                    <input
+                      type="checkbox"
+                      disabled={shared}
+                      checked={form.paths?.includes(p)}
+                      onChange={() => setForm({ ...form, paths: toggle(form.paths!, p) })}
+                    />
+                    {v.name} <small>{shared ? 'Shared by link, so it stays out' : display(p)}</small>
+                  </label>
+                )
+              })}
             </>
-          )}
-          {form.kind !== 'rename' && (
-            <small>
-              Local storage · {size(w.storage)} used · unencrypted. Review bundle contents before importing.
-            </small>
           )}
         </div>
         {err}
@@ -1211,17 +1346,17 @@ function App() {
           <i />
           <button
             className="primary"
-            disabled={busy || (form.kind !== 'copy' && !form.name?.trim())}
+            disabled={busy || (form.kind !== 'clear history' && !form.name?.trim())}
             onClick={() => {
-              if (form.kind === 'rename') void manage(form)
+              if (form.kind === 'rename' || form.kind === 'clear history') void manage(form)
               else if (form.kind === 'style') {
-                const name = form.name!.trim(),
-                  slug = name
+                const title = form.name!.trim(),
+                  slug = title
                     .toLowerCase()
                     .replace(/[^a-z0-9]+/g, '-')
                     .replace(/^-|-$/g, '')
                 if (!slug || !style.trim()) {
-                  setError('Enter a style name and instructions.')
+                  setError('Enter a style name and its text.')
                   return
                 }
                 void preview({
@@ -1232,7 +1367,7 @@ function App() {
                       before: null,
                       after:
                         '---\nname: ' +
-                        JSON.stringify(name) +
+                        JSON.stringify(title) +
                         '\nkeep-coding-instructions: ' +
                         keep +
                         '\n---\n\n' +
@@ -1244,26 +1379,43 @@ function App() {
               } else void preview(form)
             }}
           >
-            {form.kind === 'rename' ? 'Save name' : 'Review'}
+            {form.kind === 'rename' ? 'Rename' : form.kind === 'clear history' ? 'Clear history' : 'Review'}
           </button>
         </footer>
       </Modal>
     ) : null
   const recovery = w.recovery && (
     <div className="error">
-      <b>Interrupted operation · writes paused</b>
-      <pre>{w.recovery}</pre>Retry restores recognized changes. Keep external preserves unfamiliar files and
-      rolls back the rest.<button onClick={() => manage({ kind: 'retry' })}>Retry</button>
-      <button onClick={() => manage({ kind: 'keep external' })}>Keep external</button>
+      <b>A save was cut off half way. Saving is paused until you choose.</b>
+      <pre>{w.recovery.replaceAll(data.home, '~')}</pre>
+      <div className="bar wrap">
+        <button className="secondary" onClick={() => manage({ kind: 'retry' })}>
+          Put everything back
+        </button>
+        <button className="secondary" onClick={() => manage({ kind: 'keep external' })}>
+          Put back all but the files another app changed
+        </button>
+      </div>
+    </div>
+  )
+  const note = toast && (
+    <div className="toast" role="status">
+      {toast.readers?.length ? toast.readers.map((a) => <Worker key={a} agent={a} size={18} />) : <Check />}
+      <span>{toast.text}</span>
+      {!!toast.undo && !compact && (
+        <button className="secondary" disabled={busy} onClick={() => takeBack(toast.undo!)}>
+          Undo
+        </button>
+      )}
     </div>
   )
   if (compact)
     return (
       <div className="capture">
         <div className="bar" data-tauri-drag-region>
-          <h2 data-tauri-drag-region>Quick capture</h2>
+          <h2 data-tauri-drag-region>Quick rule</h2>
           <i data-tauri-drag-region />
-          <select value={scope} onChange={(e) => reset(e.target.value)}>
+          <select aria-label="Place" value={scope} onChange={(e) => reset(e.target.value)}>
             <option value="">Personal</option>
             {data.recent.map((p) => (
               <option key={p} value={p}>
@@ -1271,45 +1423,62 @@ function App() {
               </option>
             ))}
           </select>
-          <button title="Open project" onClick={project}>
+          <button title="Open project…" aria-label="Open project" onClick={project}>
             <FolderOpen />
           </button>
-          <select value={w.selected} onChange={(e) => reset(scope, Number(e.target.value))}>
-            {scope && <option value={0}>Project files</option>}
-            {w.profiles
-              .filter((p) => !p.archived)
-              .map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-          </select>
+          {many && (
+            <select
+              aria-label="Profile"
+              value={w.selected}
+              onChange={(e) => reset(scope, Number(e.target.value))}
+            >
+              {scope && <option value={0}>Project files</option>}
+              {w.profiles
+                .filter((p) => !p.archived)
+                .map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+            </select>
+          )}
         </div>
         {!modal && err}
         {recovery}
         {composer}
         {modal}
+        {note}
       </div>
     )
   return (
-    <div className={dragging ? 'shell dragging' : 'shell'}>
+    <div className={'shell' + (dragging ? ' dragging' : '') + (busy ? ' busy' : '')}>
       {left && sidebar}
       <main>
         <header data-tauri-drag-region className={'bar ' + (!left ? 'inset' : '')}>
           {!left && navigation}
           <span className="cut">{basename(scope) || 'Personal'}</span>
-          <span className="slash">/</span>
-          <span className="cut">{prefix}</span>
-          {(file || q || page !== 'overview' || agent) && (
+          {many && (
+            <>
+              <span className="slash">/</span>
+              <span className="cut">{prefix}</span>
+            </>
+          )}
+          {(file || !home) && (
             <>
               <span className="slash">/</span>
               <b className="cut">
-                {file ? basename(file) : q ? 'Search' : page === 'overview' ? agent : labels[page]}
+                {file
+                  ? (current?.name ?? basename(file))
+                  : q
+                    ? 'Search'
+                    : page === 'overview'
+                      ? agent
+                      : labels[page]}
               </b>
             </>
           )}
           <i data-tauri-drag-region />
-          {(w.draft || scope || !left) && <small className="good cut">{w.active_name} · Active</small>}
+          {w.draft && !scope && <small className="cut">Your tools use {w.active_name}</small>}
           {!left && (
             <button
               title="Search"
@@ -1322,7 +1491,8 @@ function App() {
             </button>
           )}
           <button
-            title="Refresh"
+            title="Look again"
+            aria-label="Look again"
             onClick={() => {
               setError('')
               void refresh()
@@ -1330,7 +1500,7 @@ function App() {
           >
             <RefreshCw />
           </button>
-          <button title="Inspector" aria-pressed={right} onClick={() => setRight(!right)}>
+          <button title="Details" aria-label="Details" aria-pressed={right} onClick={() => setRight(!right)}>
             <PanelRight />
           </button>
         </header>
@@ -1339,13 +1509,34 @@ function App() {
         <div className="work">
           <div className="center">
             <article ref={scroll}>
-              {file
-                ? editor || <p>This file is no longer available.</p>
-                : page === 'history'
-                  ? history
-                  : page === 'compare'
-                    ? compare
-                    : list}
+              {file ? (
+                editor || <p>This file is gone.</p>
+              ) : page === 'history' ? (
+                history
+              ) : page === 'compare' ? (
+                compare
+              ) : home ? (
+                <Home
+                  data={data}
+                  scope={scope}
+                  open={open}
+                  personal={(p) => go({ ...first, file: p })}
+                  list={(a, only) => go({ agent: a, page: only ? 'skill' : 'overview' })}
+                  write={(a) => {
+                    localStorage.setItem('targets', JSON.stringify([a]))
+                    setReload(reload + 1)
+                    setTimeout(
+                      () => document.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus(),
+                      30,
+                    )
+                  }}
+                  undo={undo}
+                  history={() => go({ page: 'history' })}
+                  busy={busy}
+                />
+              ) : (
+                list
+              )}
             </article>
             {!file && page !== 'history' && page !== 'compare' && composer}
           </div>
@@ -1353,12 +1544,7 @@ function App() {
         </div>
       </main>
       {modal}
-      {msg && (
-        <div className="toast">
-          <Check />
-          {msg}
-        </div>
-      )}
+      {note}
     </div>
   )
 }
