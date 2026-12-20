@@ -1,15 +1,17 @@
 # Tackroom
 
-System Settings for your AI coding tools. A local macOS menu bar app for managing instructions, skills, MCP servers and output styles across **Claude Code, Codex, Cursor, Antigravity and GitHub Copilot**.
+A tack room is where the harnesses hang. This one is a Mac menu bar app for the files that guide your coding agents: the instructions, skills, MCP servers and output styles of **Claude Code, Codex, Cursor, Antigravity and GitHub Copilot**.
 
-## What it does
+Write a rule once, choose which tools get it, see the exact lines that will change, and save. One click takes it back.
 
-- **Menu bar first.** Switch profiles, check config warnings, or press `⇧⌘Space` from any app to capture a rule without leaving your editor.
-- **Auto-detects your tools.** Shows only the harnesses installed on your Mac (with `+ Add tool` to reveal others) and discovers recent Git repositories automatically, showing the combined Personal + Project context per tool.
-- **Unifies MCP servers.** Discovers, adds, toggles and syncs MCP servers between native JSON (`~/.claude.json`, `~/.cursor/mcp.json`, `~/.gemini`, `~/.copilot`) and Codex TOML (`~/.codex/config.toml`) while keeping unrelated keys, comments and secret values safe.
-- **Shares instead of duplicating.** Link instructions via `@import` or symlinks so edits stay in sync, compare drifted files side by side, and sync missing skills from the coverage matrix.
-- **Safe profiles & 15 workflow templates.** Experiment in a separate draft—including turning skills or MCP servers off per profile—review every diff before writing, and undo any save in one click.
-- **Zero lock-in & portable.** Edits your native files directly (including Git dotfiles repos) with no account or server. Export a redacted `.tackroom.json` bundle to move setups to another Mac, always importing as a draft first.
+## What sets it apart
+
+- **Lives in your menu bar.** Switch profiles, check config warnings, or press `⇧⌘Space` from any app to capture a rule without leaving your editor.
+- **Knows what you have—and who reads what.** Auto-detects installed tools (with `+ Add tool` for others) and recent Git repositories, tracing symlinks, `@import` chains, overrides and combined Personal + Project context.
+- **Unifies MCP servers.** Discovers, adds, toggles and syncs MCP servers across native JSON (`~/.claude.json`, `~/.cursor/mcp.json`, `~/.gemini`, `~/.copilot`) and Codex TOML (`~/.codex/config.toml`) while preserving unrelated keys, comments and secrets.
+- **Shares instead of duplicating.** Link instructions via `@import` or symlinks so edits stay in sync, compare drifted files side by side, and fill skill gaps from the coverage matrix.
+- **Safe profiles & 15 workflow templates.** Experiment in a separate draft—including turning skills or MCP servers off per profile—review every diff before saving, and undo any change in one click.
+- **Leaves your files yours.** Edits native files directly (including Git dotfiles repos) with no account and no server. Export a redacted `.tackroom.json` bundle to move setups to another Mac, always importing as a draft first.
 
 ## Workflow templates
 
