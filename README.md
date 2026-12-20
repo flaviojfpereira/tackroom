@@ -1,0 +1,29 @@
+# Tackroom
+
+A tack room is where the harnesses hang. This one is a Mac app for the files that guide your coding agents: the instructions, skills and output styles of **Claude Code, Codex, Antigravity and GitHub Copilot**.
+
+Write a rule once, choose which tools get it, see the exact lines that will change, and save. One click takes it back.
+
+## What sets it apart
+
+- **It knows who reads what.** Tools share files, follow links and import other files. Tackroom traces all of it, so you see which tools an edit will reach, and which imports lead nowhere.
+- **It checks a skill before copying it.** Where tools differ, it adapts the copy. Where the copy would behave differently, it stops and says why.
+- **It never overwrites blindly.** You review every change first. If the file was edited elsewhere in the meantime, the save is refused. Earlier versions stay within reach.
+- **It lets you experiment.** Keep a second personal setup as a profile, try it, and switch back.
+- **It leaves your files yours.** Tackroom edits the real files where they already live, with no account and no server. Remove the app and your setup still works.
+
+Press ⇧⌘Space to add a rule from any app while Tackroom is running.
+
+## Run it
+
+You need macOS with the Xcode command line tools, Node 22.12+ and Rust 1.91+.
+
+```sh
+npm ci
+npm run tauri -- build --bundles app
+open src-tauri/target/release/bundle/macos/Tackroom.app
+```
+
+`npm test` runs every check against a throwaway home folder. It needs Google Chrome.
+
+The thinking behind it is in [PRODUCT.md](PRODUCT.md).
