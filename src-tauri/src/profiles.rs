@@ -90,6 +90,7 @@ impl State {
             ("project", self.project.as_ref()),
             ("claude", Some(&self.roots.claude)),
             ("codex", Some(&self.roots.codex)),
+            ("copilot", Some(&self.roots.copilot)),
             ("home", Some(&self.roots.home)),
         ];
         for files in [&mut self.files, &mut self.base, &mut self.off] {
@@ -407,8 +408,9 @@ fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
     serde_json::from_slice(data).map_err(error)
 }
 
+/// Every text file in a profile ends in .md, so anything else is a skill folder.
 fn is_skill(p: &Path) -> bool {
-    p.parent().is_some_and(|d| d.ends_with("skills")) && p.extension().is_none_or(|e| e != "md")
+    p.extension().is_none_or(|e| e != "md")
 }
 /// The folder a skill entry stands for: itself, or where its link leads.
 fn own_folder(p: &Path, img: &Image) -> PathBuf {
@@ -563,7 +565,7 @@ impl Store {
             }
         };
         if s.roots != self.roots {
-            return Err("Configuration roots changed. Restore the original home, CLAUDE_CONFIG_DIR and CODEX_HOME or make a fresh snapshot.".into());
+            return Err("Configuration roots changed. Restore the original home, CLAUDE_CONFIG_DIR, CODEX_HOME and COPILOT_HOME or make a fresh snapshot.".into());
         }
         Ok(s)
     }

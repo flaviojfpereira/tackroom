@@ -1,10 +1,10 @@
-// Opens the built window in Chrome, connected to the real Rust store in a throwaway home folder.
+// Opens the built window in WebKit, the engine of the real app, connected to the real Rust store in a throwaway home folder.
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import { chromium } from 'playwright-core'
+import { webkit } from 'playwright-core'
 
 const root = path.resolve(import.meta.dirname, '..')
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html' }
@@ -58,7 +58,7 @@ export async function start(files, links = {}) {
       .end(fs.readFileSync(found))
   })
   await new Promise((ok) => web.listen(0, '127.0.0.1', ok))
-  const browser = await chromium.launch({ channel: 'chrome' })
+  const browser = await webkit.launch()
   const problems = []
   const context = await browser.newContext({
     viewport: { width: 1160, height: 780 },

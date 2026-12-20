@@ -13,10 +13,30 @@ const COPILOT: &str = "Copilot";
 const ELSEWHERE: &str = "It lives outside the folders shown here. Change it in its own place.";
 
 #[derive(Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(from = "SavedRoots")]
 pub struct Roots {
     pub home: PathBuf,
     pub claude: PathBuf,
     pub codex: PathBuf,
+    pub copilot: PathBuf,
+}
+/// Data saved before Copilot's folder could move does not name it.
+#[derive(serde::Deserialize)]
+struct SavedRoots {
+    home: PathBuf,
+    claude: PathBuf,
+    codex: PathBuf,
+    copilot: Option<PathBuf>,
+}
+impl From<SavedRoots> for Roots {
+    fn from(s: SavedRoots) -> Self {
+        Self {
+            copilot: s.copilot.unwrap_or_else(|| s.home.join(".copilot")),
+            home: s.home,
+            claude: s.claude,
+            codex: s.codex,
+        }
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -210,6 +230,16 @@ fn describe(
     }
 }
 
+/// Two tools can come to the same place, one of them through a linked folder.
+fn merge(map: &mut BTreeMap<PathBuf, Vec<&'static str>>, path: &Path, readers: &[&'static str]) {
+    let known = map.entry(path.into()).or_default();
+    for id in readers {
+        if !known.contains(id) {
+            known.push(id);
+        }
+    }
+}
+
 /// Antigravity rules need a header that says when they apply.
 pub fn modular(path: &Path, readers: &[&str]) -> bool {
     readers.contains(&ANTI) && path.parent().is_some_and(|p| p.ends_with("rules"))
@@ -283,7 +313,7 @@ impl Inventory {
         readers: &[&'static str],
         destination: Option<&'static str>,
     ) {
-        self.places.insert(path.clone(), readers.to_vec());
+        merge(&mut self.places, &path, readers);
         let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
         if let Some(id) = destination {
             self.destinations.insert(id, resolved.clone());
@@ -298,7 +328,7 @@ impl Inventory {
                 return;
             }
         }
-        self.routes.insert(path.clone(), readers.to_vec());
+        merge(&mut self.routes, &path, readers);
         if let Some(existing) = self.files.get_mut(&resolved) {
             for id in readers {
                 if !existing.readers.contains(id) {
@@ -422,7 +452,7 @@ impl Inventory {
         depth: usize,
         project: Option<&Path>,
     ) {
-        self.places.insert(dir.clone(), readers.to_vec());
+        merge(&mut self.places, &dir, readers);
         if !dir.exists() && !dir.is_symlink() {
             return;
         }
@@ -497,6 +527,19 @@ impl Inventory {
 }
 
 impl Roots {
+    fn editable(&self) -> Vec<PathBuf> {
+        [&self.home, &self.claude, &self.codex, &self.copilot]
+            .map(PathBuf::clone)
+            .to_vec()
+    }
+    /// Where a personal folder really is, such as a dotfiles repository. A place out of reach keeps
+    /// its link, so nothing there can be changed.
+    pub fn real(&self, dir: PathBuf) -> PathBuf {
+        dir.canonicalize()
+            .ok()
+            .filter(|p| self.editable().iter().any(|root| p.starts_with(root)))
+            .unwrap_or(dir)
+    }
     pub fn scan(&self, project: Option<&Path>) -> Inventory {
         let mut inv = Inventory::default();
         if let Some(dir) = project {
@@ -607,9 +650,9 @@ impl Roots {
             }
             inv.styles = dir.join(".claude/output-styles");
         } else {
-            inv.editable = vec![self.home.clone(), self.claude.clone(), self.codex.clone()];
-            let g = self.home.join(".gemini");
-            let cop = self.home.join(".copilot");
+            inv.editable = self.editable();
+            let g = self.real(self.home.join(".gemini"));
+            let cop = &self.copilot;
             inv.codex(&self.codex, true, &[]);
             inv.add(
                 self.claude.join("CLAUDE.md"),
@@ -627,23 +670,20 @@ impl Roots {
             for file in ["AGENTS.md", "config/AGENTS.md", "config/GEMINI.md"] {
                 inv.add(g.join(file), "instruction", &[ANTI], None);
             }
-            inv.styles = self.claude.join("output-styles");
+            inv.styles = self.real(self.claude.join("output-styles"));
             inv.folder(inv.styles.clone(), "style", &[CLAUDE], 0, None);
             inv.folder(self.claude.join("rules"), "instruction", &[CLAUDE], 8, None);
             inv.folder(cop.join("instructions"), "instruction", &[COPILOT], 8, None);
             inv.folder(g.join("config/rules"), "instruction", &[ANTI], 0, None);
-            inv.folder(
-                self.home.join(".agents/skills"),
-                "skill",
-                &[CODEX, ANTI, COPILOT],
-                0,
-                None,
-            );
-            inv.folder(self.codex.join("skills"), "skill", &[CODEX], 0, None);
-            inv.folder(self.claude.join("skills"), "skill", &[CLAUDE], 0, None);
-            inv.folder(cop.join("skills"), "skill", &[COPILOT], 0, None);
+            let mut skills = |dir: PathBuf, readers: &[&'static str]| {
+                inv.folder(self.real(dir), "skill", readers, 0, None)
+            };
+            skills(self.home.join(".agents/skills"), &[CODEX, ANTI, COPILOT]);
+            skills(self.codex.join("skills"), &[CODEX]);
+            skills(self.claude.join("skills"), &[CLAUDE]);
+            skills(cop.join("skills"), &[COPILOT]);
             for folder in ["config/skills", "antigravity-cli/skills", "skills"] {
-                inv.folder(g.join(folder), "skill", &[ANTI], 0, None);
+                skills(g.join(folder), &[ANTI]);
             }
         }
         inv.follow_imports(&self.home);

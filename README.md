@@ -14,9 +14,18 @@ Write a rule once, choose which tools get it, see the exact lines that will chan
 
 Press ⇧⌘Space to add a rule from any app while Tackroom is running.
 
-## Run it
+## Install
 
-You need macOS with the Xcode command line tools, Node 22.12+ and Rust 1.91+.
+For macOS 13.3 or newer, on Apple and Intel Macs.
+
+1. Download the disk image from [Releases](https://github.com/flaviojfpereira/tackroom/releases/latest), open it and drag Tackroom to Applications.
+2. Open Tackroom. Apple has not checked this app, so macOS blocks it the first time. Go to System Settings, Privacy & Security, and click **Open Anyway**.
+
+It finds your files by itself, also in a dotfiles repository or in a folder you set with `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `COPILOT_HOME`.
+
+## Build it yourself
+
+You need the Xcode command line tools, Node 22.12+ and Rust 1.91+.
 
 ```sh
 npm ci
@@ -24,6 +33,6 @@ npm run tauri -- build --bundles app
 open src-tauri/target/release/bundle/macos/Tackroom.app
 ```
 
-`npm test` runs every check against a throwaway home folder. It needs Google Chrome.
+`npm test` runs every check against a throwaway home folder. Run `npx playwright-core install webkit` once before it.
 
 The thinking behind it is in [PRODUCT.md](PRODUCT.md).

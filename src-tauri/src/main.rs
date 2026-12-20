@@ -13,9 +13,14 @@ mod transfer;
 use discovery::Roots;
 use profiles::{Preview, Request};
 use std::{
+    collections::BTreeMap,
+    ffi::OsStr,
     fs,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::Mutex,
+    process::{Command, Stdio},
+    sync::{LazyLock, Mutex, mpsc},
+    time::{Duration, Instant},
 };
 use store::{Snapshot, Store, error, location};
 use tauri::{Emitter, Manager, State};
@@ -100,7 +105,7 @@ async fn reveal(path: PathBuf) -> Result<(), String> {
     if !path.is_absolute() || !path.exists() {
         return Err("There is no file to show yet".into());
     }
-    std::process::Command::new("/usr/bin/open")
+    Command::new("/usr/bin/open")
         .arg("-R")
         .arg(path)
         .status()
@@ -125,10 +130,55 @@ fn adopt_relay_data(data: &Path) -> Result<(), String> {
     fs::rename(copy, new).map_err(error)
 }
 
+/// Where the login shell says the tools keep their files. It is asked for these names only.
+/// shortcut: a shell that needs longer than the limit is ignored, show a warning if someone hits it.
+fn shell_folders(shell: &OsStr, limit: Duration) -> BTreeMap<String, PathBuf> {
+    const ASK: &str = r#"echo; /usr/bin/env | /usr/bin/grep -E "^(CLAUDE_CONFIG_DIR|CODEX_HOME|COPILOT_HOME)="; echo tackroom-end"#;
+    let mut found = BTreeMap::new();
+    let Ok(mut child) = Command::new(shell)
+        .args(["-ilc", ASK])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return found;
+    };
+    let (send, lines) = mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = send.send(line);
+            }
+        });
+    }
+    let end = Instant::now() + limit;
+    while let Ok(line) = lines.recv_timeout(end.saturating_duration_since(Instant::now()))
+        && line != "tackroom-end"
+    {
+        if let Some((key, value)) = line.split_once('=') {
+            found.insert(key.into(), value.into());
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    found
+}
+
+/// An app opened from Finder does not get what the shell sets. One started in a terminal already has it.
+static FROM_SHELL: LazyLock<BTreeMap<String, PathBuf>> = LazyLock::new(|| {
+    if std::env::var_os("SHLVL").is_some() {
+        return BTreeMap::new();
+    }
+    let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into());
+    shell_folders(&shell, Duration::from_secs(5))
+});
+
 fn resolve_roots(home: PathBuf) -> Roots {
     let config = |key: &str, folder: &str| {
         let p = std::env::var_os(key)
             .map(PathBuf::from)
+            .or_else(|| FROM_SHELL.get(key).cloned())
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| home.join(folder));
         p.canonicalize().unwrap_or(p)
@@ -136,6 +186,7 @@ fn resolve_roots(home: PathBuf) -> Roots {
     Roots {
         claude: config("CLAUDE_CONFIG_DIR", ".claude"),
         codex: config("CODEX_HOME", ".codex"),
+        copilot: config("COPILOT_HOME", ".copilot"),
         home,
     }
 }
@@ -150,6 +201,7 @@ fn verify_roots(store: &Store) -> Result<(), String> {
 }
 
 fn main() {
+    std::thread::spawn(|| LazyLock::force(&FROM_SHELL));
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -168,7 +220,12 @@ fn main() {
                 .truncate(false)
                 .write(true)
                 .open(data.join("tackroom.lock"))?;
-            lock.try_lock()?;
+            if lock.try_lock().is_err() {
+                let _ = Command::new("/usr/bin/osascript")
+                    .args(["-e", r#"display alert "Tackroom is already open" message "To use this copy, quit the other one first with ⌘Q.""#])
+                    .status();
+                std::process::exit(0);
+            }
             app.manage(lock);
             adopt_relay_data(&data)?;
             let db = rusqlite::Connection::open(data.join("tackroom.sqlite3"))?;

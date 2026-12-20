@@ -16,17 +16,19 @@ fn target(store: &Store, scope: &str, agent: &str) -> Result<PathBuf, String> {
     } else {
         &store.roots.home
     };
-    Ok(match agent {
+    let folder = match agent {
         "Claude Code" if !project => store.roots.claude.join("skills"),
         "Claude Code" => dir.join(".claude/skills"),
         "Antigravity" if !project => dir.join(".gemini/config/skills"),
         "Codex" | "Antigravity" => dir.join(".agents/skills"),
-        "Copilot" => dir.join(if project {
-            ".github/skills"
-        } else {
-            ".copilot/skills"
-        }),
+        "Copilot" if !project => store.roots.copilot.join("skills"),
+        "Copilot" => dir.join(".github/skills"),
         _ => return Err("Choose a tool".into()),
+    };
+    Ok(if project {
+        folder
+    } else {
+        store.roots.real(folder)
     })
 }
 
@@ -110,7 +112,7 @@ pub fn prepare(
             plan.notes.push(
                 "Goes to Codex's own folder, because only Codex follows its start rules.".into(),
             );
-            store.roots.codex.join("skills")
+            store.roots.real(store.roots.codex.join("skills"))
         } else {
             target(store, &r.scope, &r.agent)?
         };

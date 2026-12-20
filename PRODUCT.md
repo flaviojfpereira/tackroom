@@ -6,7 +6,7 @@ A local desktop app for people who switch between Claude Code, Codex, Antigravit
 
 I can write a rule once, choose who should read it, see the files that will change, and undo the edit later. My setup keeps working if I uninstall Tackroom. I can use an external editor at any time.
 
-Start with a personal installation on macOS. Resolve paths from the current user, environment overrides and selected folders. Keep the design portable to Windows and Linux. No account, telemetry or network access is required for the core experience.
+Start on macOS, for any Mac with version 13.3 or newer. Resolve paths from the current user, what the login shell sets, linked folders and selected folders, so it works on a Mac it has never seen. Keep the design portable to Windows and Linux. No account, telemetry or network access is required for the core experience.
 
 ## What opening the app feels like
 

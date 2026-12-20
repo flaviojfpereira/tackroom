@@ -29,13 +29,14 @@ test('a rule typed once lands in the files after ⌘↩ twice, and Undo takes it
   await page.getByText('Pick a tool first').waitFor()
   await tool(page, 'Claude Code').click()
   await tool(page, 'Codex').click()
-  await box.press('Meta+Enter')
+  await page.keyboard.press('Meta+Enter')
   const apply = page.getByRole('button', { name: /Apply changes/ })
   await apply.waitFor()
   assert.ok(await apply.evaluate((b) => b === document.activeElement))
   assert.ok(await page.locator('.plus', { hasText: 'Always say please.' }).first().isVisible())
   assert.equal(await page.locator('.diff', { hasText: 'Rule number 20.' }).count(), 0)
   assert.equal(read('.claude/CLAUDE.md'), before)
+  await page.getByRole('button', { name: 'Side by side' }).first().click()
   await page.keyboard.press('Meta+Enter')
   await page.getByRole('status').getByText('Saved').waitFor()
   assert.equal(read('.claude/CLAUDE.md'), before + '\nAlways say please.\n')
@@ -44,6 +45,28 @@ test('a rule typed once lands in the files after ⌘↩ twice, and Undo takes it
   await page.getByText('Undone').waitFor()
   assert.equal(read('.claude/CLAUDE.md'), before)
   assert.equal(read('.codex/AGENTS.md'), home['.codex/AGENTS.md'])
+})
+
+test('on a Mac without any tool files, the first rule creates them', async (t) => {
+  const { page, read, at } = await session(t, {})
+  assert.equal(await page.getByText('No instructions yet. Write the first one.').count(), 4)
+  for (const folder of ['.claude', '.codex', '.gemini', '.copilot']) assert.ok(!fs.existsSync(at(folder)))
+  const box = page.getByLabel('New rule')
+  await box.fill('Always say please.')
+  for (const name of ['Claude Code', 'Codex', 'Antigravity', 'Copilot']) await tool(page, name).click()
+  await box.press('Meta+Enter')
+  await page.getByRole('button', { name: /Apply changes/ }).click()
+  await page.getByRole('status').getByText('Saved').waitFor()
+  for (const file of [
+    '.claude/CLAUDE.md',
+    '.codex/AGENTS.md',
+    '.gemini/GEMINI.md',
+    '.copilot/copilot-instructions.md',
+  ])
+    assert.equal(read(file).trim(), 'Always say please.')
+  await page.getByRole('status').getByRole('button', { name: 'Undo' }).click()
+  await page.getByText('Undone').waitFor()
+  assert.ok(!fs.existsSync(at('.claude/CLAUDE.md')))
 })
 
 test('a rule goes under the chosen heading, and Escape in the review saves nothing', async (t) => {

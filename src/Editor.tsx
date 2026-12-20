@@ -257,7 +257,17 @@ export function Composer({
     })
   }
   return (
-    <div className={'composer ' + (open ? 'open' : '')} ref={ref}>
+    <div
+      className={'composer ' + (open ? 'open' : '')}
+      ref={ref}
+      tabIndex={-1} // WebKit does not focus a clicked button, so the click lands here and ⌘↩ still works
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault()
+          if (!e.repeat) send()
+        }
+      }}
+    >
       <textarea
         rows={1}
         placeholder="What should your tools remember?"
@@ -269,10 +279,6 @@ export function Composer({
           localStorage.setItem(key, e.target.value)
         }}
         onKeyDown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-            e.preventDefault()
-            if (!e.repeat) send()
-          }
           if (e.key === 'Escape' && !compact) {
             e.stopPropagation()
             e.currentTarget.blur()

@@ -37,6 +37,7 @@ fn serve() {
     let roots = Roots {
         claude: home.join(".claude"),
         codex: home.join(".codex"),
+        copilot: home.join(".copilot"),
         home: home.clone(),
     };
     let db = rusqlite::Connection::open(home.join("test.sqlite3")).unwrap();

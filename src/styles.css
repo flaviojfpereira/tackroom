@@ -875,6 +875,7 @@ summary {
 
 /* Rule box */
 .composer {
+  outline: none;
   flex: none;
   gap: 9px;
   border: 1px solid var(--edge);

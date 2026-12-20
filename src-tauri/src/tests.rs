@@ -16,6 +16,7 @@ impl Fixture {
         let roots = Roots {
             codex: home.join("codex-user"),
             claude: home.join(".claude"),
+            copilot: home.join(".copilot"),
             home,
         };
         Self(
@@ -38,6 +39,21 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0.roots.home).unwrap();
     }
+}
+/// A second folder that is not below the home folder.
+fn outside(f: &Fixture) -> Fixture {
+    let roots = Roots {
+        home: f.0.roots.home.with_extension("other"),
+        ..f.0.roots.clone()
+    };
+    Fixture(
+        Store::new(
+            roots,
+            rusqlite::Connection::open_in_memory().unwrap(),
+            false,
+        )
+        .unwrap(),
+    )
 }
 fn edit(path: &Path, before: Option<&str>, after: &str) -> Edit {
     Edit {
@@ -1069,6 +1085,113 @@ fn a_linked_skills_folder_is_read_by_both_tools() {
     assert!(inv.files[&p].locked.is_none() && inv.alerts.is_empty());
 }
 
+#[test]
+fn folders_linked_to_a_dotfiles_repo_work_like_real_ones() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let home = &s.roots.home;
+    let build = f.put("dotfiles/my tools/build/SKILL.md", DOC);
+    let old = f.put("dotfiles/styles/old.md", "Old");
+    f.put("dotfiles/gemini/other", "x");
+    f.put("codex-user/skills/ship/SKILL.md", DOC);
+    f.put("codex-user/skills/ship/scripts/go", "x");
+    fs::create_dir_all(&s.roots.claude).unwrap();
+    for (link, to) in [
+        (".claude/skills", "my tools"),
+        (".claude/output-styles", "styles"),
+        (".gemini", "gemini"),
+    ] {
+        std::os::unix::fs::symlink(home.join("dotfiles").join(to), home.join(link)).unwrap();
+    }
+    let inv = s.snapshot("").unwrap().inventory;
+    assert!(inv.files[&build].locked.is_none() && inv.files[&old].locked.is_none());
+    assert_eq!(inv.files[&build].readers, ["Claude Code"]);
+
+    let before = tree(&home.join("dotfiles"));
+    turn(s, "skill off", 0, std::slice::from_ref(&build));
+    assert!(!build.exists());
+    let id = s.snapshot("").unwrap().workspace.off[0].id.clone();
+    turn(s, "skill on", 0, &[id]);
+    assert_eq!(tree(&home.join("dotfiles")), before);
+
+    s.apply("", &[edit(&build, Some(DOC), &(DOC.to_owned() + "More"))])
+        .unwrap();
+    s.apply("", &[edit(&inv.styles.join("new.md"), None, "New")])
+        .unwrap();
+    s.apply("", &[edit(&inv.destinations["Antigravity"], None, "Rule")])
+        .unwrap();
+    commit(
+        s,
+        Request {
+            paths: vec![s.roots.codex.join("skills/ship/SKILL.md")],
+            agent: "Claude Code".into(),
+            name: "ship".into(),
+            ..request(s, "copy", 0)
+        },
+    );
+    for p in [
+        "styles/new.md",
+        "gemini/GEMINI.md",
+        "my tools/ship/SKILL.md",
+    ] {
+        assert!(home.join("dotfiles").join(p).is_file(), "{p}");
+    }
+}
+
+#[test]
+fn a_moved_copilot_folder_is_used_and_older_data_still_opens() {
+    let mut f = Fixture::new();
+    let other = outside(&f);
+    let p = other.put("copilot-instructions.md", "Rule");
+    let skill = other.put("skills/build/SKILL.md", DOC);
+    f.0.roots.copilot = other.0.roots.home.clone();
+    let s = &f.0;
+    let inv = s.snapshot("").unwrap().inventory;
+    assert_eq!(inv.destinations["Copilot"], p);
+    assert_eq!(inv.files[&skill].readers, ["Copilot"]);
+    duplicate(s);
+    turn(s, "skill off", 2, std::slice::from_ref(&skill));
+    commit(s, request(s, "switch", 2));
+    assert!(!skill.exists() && p.exists());
+
+    let mut saved = serde_json::to_value(&s.roots).unwrap();
+    saved.as_object_mut().unwrap().remove("copilot");
+    let roots: Roots = serde_json::from_value(saved).unwrap();
+    assert!(roots.copilot == s.roots.home.join(".copilot"));
+}
+
+#[test]
+fn folders_moved_in_the_shell_settings_are_found() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let shell = |name: &str, text: &str| {
+        let p = f.put(name, text);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let wait = std::time::Duration::from_millis(1500);
+    let noisy = shell(
+        "noisy",
+        "#!/bin/sh\nexport CODEX_HOME='/a b/é' SECRET=1\nCOPILOT_HOME=/not/exported\nprintf 'Welcome! '\nsleep 9 &\n/bin/sh \"$@\" 2>&1\n",
+    );
+    let start = std::time::Instant::now();
+    let found = shell_folders(noisy.as_os_str(), wait);
+    assert!(
+        start.elapsed() < wait,
+        "does not wait for what the shell left running"
+    );
+    assert_eq!(found.get("CODEX_HOME"), Some(&PathBuf::from("/a b/é")));
+    assert!(!found.contains_key("COPILOT_HOME") && !found.contains_key("SECRET"));
+
+    let stuck = shell("stuck", "#!/bin/sh\nexec sleep 9\n");
+    assert!(shell_folders(stuck.as_os_str(), wait).is_empty());
+    assert!(start.elapsed() < wait * 3);
+    assert!(shell_folders("/no/such/shell".as_ref(), wait).is_empty());
+    for real in ["/bin/zsh", "/bin/bash"] {
+        assert!(shell_folders(real.as_ref(), wait * 4).len() < 4, "{real}");
+    }
+}
+
 /// One skill shared by link, one that links out of the scanned folders, and one plain skill.
 fn linked_skills(f: &Fixture) -> Vec<PathBuf> {
     let home = &f.0.roots.home;
@@ -1329,9 +1452,10 @@ fn skills_outside_reach_and_in_projects_cannot_be_turned_off() {
     let f = Fixture::new();
     let s = &f.0;
     let home = &s.roots.home;
-    let far = f.put("elsewhere/far/SKILL.md", DOC);
+    let other = outside(&f);
+    let far = other.put("far/SKILL.md", DOC);
     fs::create_dir_all(home.join(".gemini")).unwrap();
-    std::os::unix::fs::symlink(home.join("elsewhere"), home.join(".gemini/skills")).unwrap();
+    std::os::unix::fs::symlink(&other.0.roots.home, home.join(".gemini/skills")).unwrap();
     let off = |scope: &str, p: &Path| {
         s.preview(Request {
             scope: scope.into(),
