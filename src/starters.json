@@ -1,0 +1,456 @@
+{
+  "profiles": [
+    {
+      "name": "Everyday coding",
+      "group": "Combined workflows",
+      "summary": "Keep routine changes small, readable and covered by a useful check.",
+      "rule": "Start with the behavior the user needs. Try the nearest working example before adding code. Keep decisions easy to trace and choose one check that would fail if the change were wrong. For a small fix, skip planning ceremonies.",
+      "skills": [
+        "reuse-first",
+        "trace-the-path",
+        "audit-test-signal",
+        "trim-diff"
+      ],
+      "style": {
+        "slug": "daily-update",
+        "text": "Start with the outcome. Include the most informative check and any unresolved risk. Keep the explanation proportional to the change. When the fix is subtle, show one example that distinguishes the old and new behavior."
+      }
+    },
+    {
+      "name": "Idea to feature",
+      "group": "Combined workflows",
+      "summary": "Take a rough request through discovery, planning, tests and a working feature.",
+      "rule": "Scale the planning effort to the uncertainty. Resolve the product decision that affects implementation most, then identify the smallest useful scenario. Implement one scenario through the public interface at a time. Stop for feedback when the next decision belongs to the user.",
+      "skills": [
+        "grill-the-idea",
+        "draft-brief",
+        "slice-issues",
+        "red-green-refactor",
+        "check-scope"
+      ],
+      "style": {
+        "slug": "feature-progress",
+        "text": "Use the same user story from discovery through delivery. During planning, show open decisions and the first demo. During implementation, report what can be tried now, evidence for that behavior and which stories are still pending."
+      }
+    },
+    {
+      "name": "Production fix",
+      "group": "Combined workflows",
+      "summary": "Reproduce an incident, prevent recurrence and plan a safe recovery.",
+      "rule": "Separate containment from the permanent fix. Use synthetic reproductions and protect customer data. Establish a causal link, pin the failure in a check and plan recovery before recommending a rollout. Leave production changes and deployments to explicitly authorized steps.",
+      "skills": [
+        "trace-failure",
+        "pin-regression",
+        "replay-safety",
+        "plan-rollback",
+        "checkpoint-work"
+      ],
+      "style": {
+        "slug": "incident-update",
+        "text": "State current impact, evidence, and what remains uncertain. Distinguish proposed mitigations from actions actually taken. Include the rollback trigger and the next check that would change the decision."
+      }
+    },
+    {
+      "name": "Ponytail",
+      "group": "Inspired by",
+      "summary": "Fix a well-defined problem with the least new code and maintenance.",
+      "rule": "Look for an existing capability before adding code. Trace all affected callers and preserve their validation, failure handling and accessibility. Prefer the shortest change another engineer can comfortably explain. Name the check that proves it works.",
+      "skills": [
+        "reuse-first",
+        "trim-diff"
+      ],
+      "style": {
+        "slug": "short-handoff",
+        "text": "Lead with what changed for the user. Follow with the strongest check and any material limitation. Keep routine progress and exhaustive file lists out of the handoff. Expand when the user asks for an explanation."
+      }
+    },
+    {
+      "name": "Matt Pocock",
+      "group": "Inspired by",
+      "summary": "Clarify a rough idea, write a product brief and split it into demoable issues.",
+      "rule": "Start with the user’s goal and the project’s own vocabulary. Resolve technical questions by reading the code. Ask one consequential product question at a time, with a recommendation. For implementation, take one thin path through the real system and test its public behavior.",
+      "skills": [
+        "grill-the-idea",
+        "draft-brief",
+        "slice-issues"
+      ],
+      "style": {
+        "slug": "decision-brief",
+        "text": "During discovery, ask one focused question with a recommended answer and the tradeoff. During planning, use consistent domain terms and ordered demonstrations. During delivery, map each completed behavior to evidence."
+      }
+    },
+    {
+      "name": "UB Mode",
+      "group": "Inspired by",
+      "summary": "Build from a failing example, then harden boundaries, retries and tests.",
+      "rule": "Define the valid states and the smallest observable example before changing behavior. Get a working result, then improve the design under tests. Keep each decision in one place. When repeated fixes fail at the same check, revisit the assumption they share.",
+      "skills": [
+        "make-it-work",
+        "make-it-right",
+        "replay-safety"
+      ],
+      "style": {
+        "slug": "engineering-log",
+        "text": "Give a compact record of the behavior, the failing example, the change that fixed it and the checks after cleanup. For an invariant, show one valid and one rejected example. Distinguish observed results from assumptions."
+      }
+    },
+    {
+      "name": "Grug",
+      "group": "Inspired by",
+      "summary": "Make a confusing code path easy to trace, debug and change.",
+      "rule": "Keep related behavior close enough to read together. Prefer explicit control flow and ordinary values. Let real examples reveal which parts should vary. Introduce a boundary when a small interface can hide a genuinely difficult detail.",
+      "skills": [
+        "trace-the-path",
+        "test-the-abstraction"
+      ],
+      "style": {
+        "slug": "plain-explanation",
+        "text": "Explain the behavior in everyday language with one concrete example. Name the confusing part and show the simpler path. Use the project’s technical terms where precision matters. Avoid roleplay."
+      }
+    },
+    {
+      "name": "Small changes",
+      "group": "Delivery",
+      "summary": "Ship one end-to-end behavior and keep the diff reviewable.",
+      "rule": "Keep each change independently useful and easy to undo. Follow the nearest working example. Verify the affected behavior and name anything you could not check.",
+      "skills": [
+        "ship-small",
+        "check-scope"
+      ],
+      "style": {
+        "slug": "change-note",
+        "text": "Open with the user-visible result. Give the check that demonstrated it, then any remaining slices. Limit file lists to entry points the reader may want to inspect."
+      }
+    },
+    {
+      "name": "Test first",
+      "group": "Verification",
+      "summary": "Develop behavior through examples that fail before the fix.",
+      "rule": "For behavior changes, express the expected result as an observable example before implementation. Prefer tests through the public interface. If automation is impractical, record a repeatable manual check.",
+      "skills": [
+        "red-green-refactor",
+        "audit-test-signal"
+      ],
+      "style": {
+        "slug": "test-evidence",
+        "text": "Report the example, why it failed before the change, and what passed after it. Distinguish a setup failure from a failing assertion. Include a short rerun command."
+      }
+    },
+    {
+      "name": "Debugging",
+      "group": "Verification",
+      "summary": "Investigate a failure, then turn the cause into a regression check.",
+      "rule": "Separate observations from hypotheses. Preserve a reproducer and change one variable at a time. Avoid logging credentials or private inputs.",
+      "skills": [
+        "trace-failure",
+        "pin-regression"
+      ],
+      "style": {
+        "slug": "incident-note",
+        "text": "Lead with the symptom and whether it is still reproducible. Separate observed facts, discarded hypotheses and unresolved questions. Close with the smallest safe reproducer and next check."
+      }
+    },
+    {
+      "name": "Review and release",
+      "group": "Verification",
+      "summary": "Check a change for regressions and plan a reversible rollout.",
+      "rule": "For reviews, lead with actionable regressions and evidence. Distinguish blocking issues from optional suggestions. Keep review-only requests read-only.",
+      "skills": [
+        "release-review",
+        "plan-rollback"
+      ],
+      "style": {
+        "slug": "release-verdict",
+        "text": "Start with readiness and the strongest supporting fact. Separate blockers from follow-ups. For each blocker include an affected user, a reproducible trigger and the relevant code location."
+      }
+    },
+    {
+      "name": "UI iteration",
+      "group": "Delivery",
+      "summary": "Develop against real screens, then check interaction and accessibility.",
+      "rule": "Reuse the product’s components and visual language. For visible changes, exercise a real user journey with realistic content and inspect the rendered result at normal and constrained sizes. Say which states you could not inspect.",
+      "skills": [
+        "visual-pass",
+        "interaction-pass"
+      ],
+      "style": {
+        "slug": "visual-review",
+        "text": "Describe the before and after through the user’s action. Group findings by screen and state. For a defect include the viewport, trigger and visible symptom. Separate visual inspection from automated evidence."
+      }
+    },
+    {
+      "name": "Legacy refactor",
+      "group": "Delivery",
+      "summary": "Change unfamiliar code in reversible steps while preserving compatibility.",
+      "rule": "Treat current behavior as evidence. Separate intended fixes from structural edits. Protect external contracts, stored data and failure paths before moving code. Work in increments that can be reverted independently.",
+      "skills": [
+        "characterize-behavior",
+        "migrate-callers"
+      ],
+      "style": {
+        "slug": "compatibility-note",
+        "text": "Summarize what stayed compatible and what changed. Include a representative old input, its result, remaining callers and a concrete rollback step. Flag any migration that would destroy data."
+      }
+    },
+    {
+      "name": "Session handoff",
+      "group": "Coordination",
+      "summary": "Resume a long task without replaying the whole conversation.",
+      "rule": "Keep one verifiable milestone in focus. Record decisions and evidence at natural stopping points. On resumption, check the current files and test results before relying on an earlier summary. Use existing project notes or return a handoff in chat.",
+      "skills": [
+        "checkpoint-work",
+        "resume-work"
+      ],
+      "style": {
+        "slug": "handoff",
+        "text": "Make the response usable by a fresh session. Give the goal, verified state, unresolved risk and next action. Include exact paths and rerunnable checks when they matter. Omit secrets and long transcripts."
+      }
+    },
+    {
+      "name": "Parallel work",
+      "group": "Coordination",
+      "summary": "Split independent changes by ownership and verify the combined result.",
+      "rule": "Parallelize only genuinely independent work. Make ownership and shared contracts explicit. Keep a single owner for integration. Respect authorization for delegation, publishing and worktree changes. A passing branch still needs a combined check.",
+      "skills": [
+        "split-work",
+        "integration-check"
+      ],
+      "style": {
+        "slug": "integration-report",
+        "text": "Report the combined outcome first. For each workstream state its owner, dependency and evidence. Highlight interface mismatches, blocked work and the next integration check. Clearly mark results that were only reported by another agent."
+      }
+    }
+  ],
+  "skills": {
+    "reuse-first": {
+      "trigger": "Use when a request seems to need a new helper, flag, service or dependency.",
+      "steps": [
+        "State the missing behavior as one input and its expected result. Identify the constraint that makes the current path fall short.",
+        "Search for the nearest working example. Try existing configuration, project code, platform features and installed packages in that order. Stop at the first option that meets the constraint.",
+        "Compare that option against adding a new mechanism. Count new decisions callers have to make and new failure paths they have to handle.",
+        "Implement the simpler complete option if requested. Run the example through a real caller and show the result."
+      ]
+    },
+    "trim-diff": {
+      "trigger": "Use to reduce overengineering in a proposed patch without changing its behavior.",
+      "steps": [
+        "Identify the observable contract, the evidence for it and which hunks belong to this task.",
+        "Find single-use wrappers, unused extension points and conversions that immediately reverse each other. For each, follow the value back to its source.",
+        "Remove one layer at a time when the direct path is easier to read. Keep meaningful error boundaries and preserve other contributors’ work.",
+        "Rerun the same checks. Explain any remaining complexity by naming the concrete case that needs it."
+      ]
+    },
+    "grill-the-idea": {
+      "trigger": "Use for an ambiguous feature idea when the user wants to stress-test decisions before planning.",
+      "steps": [
+        "Trace the closest existing workflow and name its actors, events and constraints. Resolve anything the repository already answers.",
+        "Identify the decision that changes the most downstream behavior. Offer a recommendation, a concrete example and one alternative. Ask only that question.",
+        "Use the answer to update the example. Test it against an edge case such as cancellation, a retry or a second actor. Stop when the remaining choices are cheap to reverse.",
+        "Return agreed terms, decisions and unresolved assumptions. Keep a proposed glossary or decision record in the response unless the user requests a file."
+      ]
+    },
+    "draft-brief": {
+      "trigger": "Use to turn agreed decisions or a discovery conversation into a concise product requirements document.",
+      "steps": [
+        "Name the user, the problem they encounter today and the observable improvement they need.",
+        "Describe the happy path and one failure path as user stories. Give each an example with a starting state, action and expected result.",
+        "Record exclusions, unresolved decisions and constraints already imposed by the system. Keep implementation options separate from requirements.",
+        "Check every requirement against a story. Return a brief that another engineer can understand without the conversation."
+      ]
+    },
+    "slice-issues": {
+      "trigger": "Use to turn a brief or specification into ordered, independently verifiable implementation tickets.",
+      "steps": [
+        "Pick the thinnest path that crosses the real input, logic and output boundaries. Put the riskiest integration on that path.",
+        "Make each subsequent ticket deliver another observable behavior. Split large tickets by user scenario. Avoid tickets that merely add an unused layer.",
+        "Give each ticket a goal, prerequisites, demonstration, acceptance check and exclusions. Mark decisions that need a person and identify work that can proceed independently.",
+        "Walk the tickets in order to catch circular dependencies and uncovered stories. Return drafts unless the user explicitly requests publication."
+      ]
+    },
+    "make-it-work": {
+      "trigger": "Use to implement a new domain rule or state transition from a failing example.",
+      "steps": [
+        "List the input, valid starting states, allowed transition and one forbidden result. Use the same names as the business and the existing code.",
+        "Choose a public entry point and run one failing example. Verify the mismatch before editing. If automation would misrepresent the behavior, write a repeatable manual check.",
+        "Implement only the transition needed for that example. Parse outside values at the boundary and keep the decision independent of storage where practical.",
+        "Run the example and a forbidden transition. If two fixes fail the same check, write down their common premise and design a probe that could disprove it."
+      ]
+    },
+    "make-it-right": {
+      "trigger": "Use after getting a behavior working to check design quality and simplify it under tests.",
+      "steps": [
+        "Pin the observable result and inspect where the same decision is made more than once. Identify the owner of the business rule.",
+        "Remove redundant state or duplicate branches in small steps. Keep validation where untrusted data enters. Let the type or data shape rule out invalid combinations.",
+        "Exercise an overlooked branch. Use the project’s existing complexity, duplication or mutation checks when available and investigate meaningful findings.",
+        "Rerun the behavior check after each structural change. Report the reasoning, verification and remaining weak spots."
+      ]
+    },
+    "replay-safety": {
+      "trigger": "Use when a job, import or stateful operation may be retried, interrupted or executed concurrently.",
+      "steps": [
+        "Map each durable write, external effect and acknowledgement. Identify the actor that owns each mutable value.",
+        "With fake effects or disposable data, run the same request twice and interrupt it between writes. Compare the result with a single successful run.",
+        "Separate unrelated state. Where ownership must be shared, use the existing transaction or serialization mechanism to enforce the invariant.",
+        "Test restart, duplicate delivery and competing writers. Show the final state and effect count for each case."
+      ]
+    },
+    "trace-the-path": {
+      "trigger": "Use when a simple behavior is hard to follow across callbacks, events, layers or hidden state.",
+      "steps": [
+        "Follow one real input to its visible result. List only the hops where a decision, mutation or asynchronous handoff occurs.",
+        "Mark places where the reader must guess ordering, find a distant registration or know an invisible default. Pick the most expensive jump.",
+        "Show how to make that decision visible near its use. Preserve external contracts and useful logging. Prefer a direct call where indirection adds no flexibility in practice.",
+        "Walk the same example and a failure through the proposed path. Count the facts a maintainer still has to remember."
+      ]
+    },
+    "test-the-abstraction": {
+      "trigger": "Use when deciding whether to merge similar code, introduce a framework or undo a premature abstraction.",
+      "steps": [
+        "Put two real examples side by side. Identify which facts change together and which happen to look alike today.",
+        "Sketch the direct versions and a shared interface. Try a plausible change to just one caller. Count switches, parameters and unrelated files touched.",
+        "Keep separate code when callers need different policies. Share the stable rule when the interface hides more complexity than it exposes.",
+        "State the evidence that would reverse the decision. Verify the two examples through their normal entry points."
+      ]
+    },
+    "ship-small": {
+      "trigger": "Use when asked to split a feature into independently shippable changes or deliver its first slice.",
+      "steps": [
+        "Describe one user action and its observable result. Identify the real entry point, data boundary and closest existing test.",
+        "Choose the smallest end-to-end slice that produces that result. List what can wait and keep unrelated cleanup out of the diff.",
+        "Implement the slice using the existing conventions. Exercise the normal path and one likely failure at the boundary.",
+        "Review the diff for accidental changes. Report the working behavior, evidence, remaining slices and how to undo this one."
+      ]
+    },
+    "check-scope": {
+      "trigger": "Use before handing off a small feature when the diff has spread beyond its intended scope.",
+      "steps": [
+        "Compare the original request with each changed behavior. Identify files changed by someone else and leave them alone.",
+        "Classify each of your hunks as required behavior, proof, or incidental churn. Remove only your incidental edits.",
+        "Trace every caller affected by the retained diff. Rerun its narrowest useful check and identify any unverified caller."
+      ]
+    },
+    "red-green-refactor": {
+      "trigger": "Use when implementing a behavior change test-first or adding a regression test for a reproduced bug.",
+      "steps": [
+        "Pick one example that distinguishes current and desired behavior. Find the smallest existing test harness that reaches it.",
+        "Write the example and run it against the original code. Confirm the failure is the expected mismatch, not a setup error. If it passes, refine the example before changing production code.",
+        "Make the smallest general fix. Run the same check, then a neighboring boundary case. Keep the assertions intact.",
+        "Refactor only with green tests. Run the relevant suite and report the original failure and final result."
+      ]
+    },
+    "audit-test-signal": {
+      "trigger": "Use when a test passes suspiciously easily or a reviewer asks whether it would catch a regression.",
+      "steps": [
+        "Name the defect the test should detect and the public result that would change.",
+        "In an isolated test fixture or disposable copy, substitute one plausible wrong result. Confirm the test fails at the relevant assertion. Skip the mutation if isolation is unavailable.",
+        "Explain any surviving defect. Improve the assertion or setup, then rerun the unchanged implementation and report both outcomes."
+      ]
+    },
+    "trace-failure": {
+      "trigger": "Use for an intermittent failure, unexplained regression or bug whose cause is unknown.",
+      "steps": [
+        "Record expected and observed behavior, versions and the smallest safe reproducer. For intermittent failures, measure a baseline rate.",
+        "Trace the input across boundaries until the earliest divergence. Rank two plausible causes and choose a probe that would distinguish them.",
+        "Run the probe before patching. If the result contradicts the hypothesis, revise it. Remove temporary diagnostics.",
+        "Fix the cause, rerun the original reproducer and a nearby unaffected case, and capture a regression check. Report residual uncertainty."
+      ]
+    },
+    "pin-regression": {
+      "trigger": "Use once the cause of a bug is known and a durable regression check is needed.",
+      "steps": [
+        "Reduce the failing input to the smallest case that still reaches the faulty boundary. Replace private data with synthetic values.",
+        "Add the case beside the closest public behavior test. Control time, randomness and ordering through existing seams where relevant.",
+        "Show that the case distinguishes old and corrected behavior. Include a nearby valid input so the fix cannot pass by rejecting everything."
+      ]
+    },
+    "release-review": {
+      "trigger": "Use for pre-merge or release readiness reviews, especially changes to stored data, public interfaces or defaults.",
+      "steps": [
+        "Identify the comparison base and changed user journeys. Read callers and tests around each changed contract.",
+        "Trace one old client or existing data sample through the new path. Check empty input, retries, partial failure and rollback where relevant.",
+        "Verify each suspected regression with a minimal example or a concrete execution path. Drop speculative findings and style preferences.",
+        "Order findings by impact. Give the location, trigger, consequence and smallest useful check. If none remain, state coverage gaps and release checks still needed."
+      ]
+    },
+    "plan-rollback": {
+      "trigger": "Use to plan a staged rollout or rehearse rollback for a release with persistent state.",
+      "steps": [
+        "Identify the last compatible version, changed data formats and any step that cannot be reversed.",
+        "Specify a small initial audience, an observable success signal and a stop condition. State who decides to proceed.",
+        "Trace the recovery path using a disposable example. Separate reverting code from restoring data. Report untested steps and leave deployment to a separately authorized action."
+      ]
+    },
+    "visual-pass": {
+      "trigger": "Use when implementing a UI change from a reference or refining a screen that feels off.",
+      "steps": [
+        "Pick one task and define where the eye should land first. Capture the starting screen with disposable data at a typical width and the narrowest supported width.",
+        "Compare hierarchy, spacing, alignment and contrast with the reference or nearest finished screen. Identify the largest mismatch before editing.",
+        "Change one cause at a time using existing components or theme tokens. Recreate both views with identical data and compare them.",
+        "Try long labels, empty content and a busy state. Report the visible improvement, any clipping or movement, and the views actually inspected."
+      ]
+    },
+    "interaction-pass": {
+      "trigger": "Use before handing off an interactive flow such as a form, dialog, menu or drag action.",
+      "steps": [
+        "Complete the task by keyboard. Check focus order, visible focus, escape behavior and where focus returns after a dialog closes.",
+        "Repeat with pointer input and check that transient feedback preserves selection and stable targets. Try one invalid entry, a retry and cancellation.",
+        "Inspect accessible names and state changes using the available accessibility tree. Check reduced motion and zoom where supported.",
+        "Record each reproducible failure with its action and expected state. Add a narrow regression check for the highest impact failure if implementing a fix."
+      ]
+    },
+    "characterize-behavior": {
+      "trigger": "Use before changing poorly tested code with unclear callers or hidden side effects.",
+      "steps": [
+        "Locate a public caller and trace the outputs, writes and errors it depends on. Identify behavior that is accidental or still disputed.",
+        "Build small synthetic examples for the normal case, an awkward boundary and a known failure. Capture only stable externally observable results.",
+        "Run against the unchanged version. Isolate time, randomness and external services with the project’s existing test seams.",
+        "Separate compatibility requirements from suspected bugs. Keep disputed behavior visible as an open decision."
+      ]
+    },
+    "migrate-callers": {
+      "trigger": "Use to change a public interface or move a behavior between modules without a flag-day rewrite.",
+      "steps": [
+        "Inventory direct callers, configuration entry points and persisted representations. State what must remain compatible during migration.",
+        "Move one representative caller and compare its result against the old path using identical inputs. Keep any adapter narrow and temporary.",
+        "Move the remaining callers in verifiable groups. Search for dynamic references before removing old code.",
+        "Run compatibility checks and document how to revert the last step. Leave irreversible data conversion for explicit approval."
+      ]
+    },
+    "checkpoint-work": {
+      "trigger": "Use before pausing a long task, switching models or handing work to another session.",
+      "steps": [
+        "Restate the goal and the next acceptance check. List constraints the next session could easily miss.",
+        "Inspect the current diff. Separate completed behavior, work in progress, unrelated edits and known failures.",
+        "Give exact relevant paths, the last command and result, and one concrete next action. Include why a discarded approach failed if someone might retry it.",
+        "Remove sensitive values and raw logs. Keep the handoff compact enough to paste into a new session. Save it only where requested."
+      ]
+    },
+    "resume-work": {
+      "trigger": "Use when picking up a task from a checkpoint, progress file or another agent’s handoff.",
+      "steps": [
+        "Extract the intended result, outstanding question and last verified milestone. Treat any statements about the workspace as provisional.",
+        "Compare the handoff with the current branch, diff and relevant files. Preserve work added since the checkpoint.",
+        "Run a cheap check that can disprove the assumed starting state. Resolve discrepancies before building on that state.",
+        "Complete one outstanding milestone and record only the new evidence, decisions and remaining work."
+      ]
+    },
+    "split-work": {
+      "trigger": "Use to plan independent workstreams for a feature with multiple contributors or agents.",
+      "steps": [
+        "Draw the dependencies between outcomes. Identify shared schemas, generated files and central registries that could cause conflicting edits.",
+        "Assign a single owner to each shared change and sequence it first. Keep tightly coupled tasks together.",
+        "Draft a brief for each independent part with allowed files, assumptions, acceptance check and the result needed by the integrator.",
+        "State the integration order and one end-to-end example that crosses the boundaries. Return the plan without launching workers unless explicitly requested."
+      ]
+    },
+    "integration-check": {
+      "trigger": "Use to reconcile work from multiple branches or agents before accepting a combined change.",
+      "steps": [
+        "Read each contribution against its brief. Check for overlapping edits, divergent assumptions and work outside the assigned scope.",
+        "Trace one shared value across producers and consumers. Compare field names, defaults, errors and version expectations.",
+        "Exercise the combined behavior in an authorized integration environment. Run both focused checks and one cross-boundary test.",
+        "Report unresolved conflicts, failed checks and the responsible area. Preserve independent work and avoid publishing or deleting branches without permission."
+      ]
+    }
+  }
+}

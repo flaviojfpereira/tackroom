@@ -1,13 +1,16 @@
+use crate::mcp::{self, McpEntry};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 pub const MAX_BYTES: u64 = 1024 * 1024;
 const CLAUDE: &str = "Claude Code";
 const CODEX: &str = "Codex";
+const CURSOR: &str = "Cursor";
 const ANTI: &str = "Antigravity";
 const COPILOT: &str = "Copilot";
 const ELSEWHERE: &str = "It lives outside the folders shown here. Change it in its own place.";
@@ -39,6 +42,15 @@ impl From<SavedRoots> for Roots {
     }
 }
 
+#[derive(Clone, Serialize)]
+pub struct DotfilesRepo {
+    pub root: PathBuf,
+    pub name: String,
+    pub branch: String,
+    pub dirty: bool,
+    pub tools: Vec<&'static str>,
+}
+
 #[derive(Serialize, Default)]
 pub struct Inventory {
     pub routes: BTreeMap<PathBuf, Vec<&'static str>>,
@@ -47,6 +59,9 @@ pub struct Inventory {
     pub styles: PathBuf,
     pub alerts: Vec<String>,
     pub active_style: Option<String>,
+    pub detected: Vec<&'static str>,
+    pub mcps: Vec<McpEntry>,
+    pub dotfiles: Vec<DotfilesRepo>,
     /// Every file and folder a tool looks at, also when nothing is there yet.
     #[serde(skip)]
     places: BTreeMap<PathBuf, Vec<&'static str>>,
@@ -488,7 +503,9 @@ impl Inventory {
                 self.add(file, kind, readers, None);
             } else if depth > 0 && path.is_dir() {
                 self.folder(path, kind, readers, depth - 1, project);
-            } else if path.extension().is_some_and(|e| e == "md")
+            } else if path
+                .extension()
+                .is_some_and(|e| e == "md" || (readers.contains(&CURSOR) && e == "mdc"))
                 && (readers != [COPILOT] || path.to_string_lossy().ends_with(".instructions.md"))
             {
                 self.add(path, kind, readers, None);
@@ -540,8 +557,145 @@ impl Roots {
             .filter(|p| self.editable().iter().any(|root| p.starts_with(root)))
             .unwrap_or(dir)
     }
+    /// Tools detected on this Mac by config folder, app bundle, or login PATH.
+    pub fn detect_tools(&self) -> Vec<&'static str> {
+        let live_mac = !cfg!(test) && std::env::var_os("TACKROOM_TEST_HOME").is_none();
+        let has_app = |name: &str| {
+            live_mac
+                && (Path::new("/Applications").join(name).exists()
+                    || self.home.join("Applications").join(name).exists())
+        };
+        let has_bin = |cmd: &str| {
+            live_mac
+                && std::env::var_os("PATH").is_some_and(|paths| {
+                    std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file())
+                })
+        };
+        let mut out = vec![];
+        if self.claude.exists()
+            || self.home.join(".claude.json").exists()
+            || has_bin("claude")
+        {
+            out.push(CLAUDE);
+        }
+        if self.codex.exists() || has_bin("codex") || has_app("Codex.app") {
+            out.push(CODEX);
+        }
+        if self.home.join(".cursor").exists() || has_app("Cursor.app") || has_bin("cursor") {
+            out.push(CURSOR);
+        }
+        if self.home.join(".gemini").exists()
+            || has_app("Antigravity.app")
+            || has_bin("agy")
+            || has_bin("gemini")
+        {
+            out.push(ANTI);
+        }
+        if self.copilot.exists() || has_bin("copilot") {
+            out.push(COPILOT);
+        }
+        out
+    }
+    /// Recent Git repositories seen in Claude Code or Codex configuration.
+    pub fn discover_projects(&self) -> Vec<PathBuf> {
+        let mut seen = BTreeSet::new();
+        let mut found = vec![];
+        let mut consider = |raw: &str| {
+            if found.len() >= 12 || raw.is_empty() {
+                return;
+            }
+            let p = Path::new(raw);
+            if !p.is_absolute() || p == self.home || !p.is_dir() {
+                return;
+            }
+            if !p.join(".git").exists() {
+                return;
+            }
+            let Ok(canon) = p.canonicalize() else {
+                return;
+            };
+            if canon != self.home && seen.insert(canon.clone()) {
+                found.push(canon);
+            }
+        };
+        if let Ok(Some(raw)) = read(&self.home.join(".claude.json"))
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(projects) = val.get("projects").and_then(|v| v.as_object())
+        {
+            for path in projects.keys() {
+                consider(path);
+            }
+        }
+        if let Ok(Some(raw)) = read(&self.codex.join("config.toml"))
+            && let Ok(doc) = raw.parse::<toml_edit::DocumentMut>()
+            && let Some(projects) = doc.get("projects").and_then(|i| i.as_table())
+        {
+            for (path, _) in projects.iter() {
+                consider(path);
+            }
+        }
+        found
+    }
+    /// Detects Git / dotfiles repositories backing any personal tool folder.
+    fn detect_dotfiles(&self) -> Vec<DotfilesRepo> {
+        let candidates: [(&'static str, PathBuf); 6] = [
+            (CLAUDE, self.claude.clone()),
+            (CODEX, self.codex.clone()),
+            (CURSOR, self.home.join(".cursor")),
+            (ANTI, self.home.join(".gemini")),
+            (COPILOT, self.copilot.clone()),
+            (CODEX, self.home.join(".agents")),
+        ];
+        let mut by_repo: BTreeMap<PathBuf, Vec<&'static str>> = BTreeMap::new();
+        for (tool, dir) in candidates {
+            if !dir.exists() {
+                continue;
+            }
+            let resolved = dir.canonicalize().unwrap_or(dir);
+            if let Some(repo) = resolved.ancestors().find(|a| a.join(".git").exists()) {
+                let tools = by_repo.entry(repo.to_path_buf()).or_default();
+                if !tools.contains(&tool) {
+                    tools.push(tool);
+                }
+            }
+        }
+        by_repo
+            .into_iter()
+            .map(|(root, tools)| {
+                let name = root
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                let branch = fs::read_to_string(root.join(".git/HEAD"))
+                    .ok()
+                    .and_then(|s| {
+                        s.trim()
+                            .strip_prefix("ref: refs/heads/")
+                            .map(String::from)
+                            .or_else(|| Some(s.trim().chars().take(7).collect()))
+                    })
+                    .unwrap_or_default();
+                let dirty = Command::new("/usr/bin/git")
+                    .args(["-C", root.to_str().unwrap_or_default(), "status", "--porcelain"])
+                    .output()
+                    .ok()
+                    .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
+                DotfilesRepo {
+                    root,
+                    name,
+                    branch,
+                    dirty,
+                    tools,
+                }
+            })
+            .collect()
+    }
     pub fn scan(&self, project: Option<&Path>) -> Inventory {
-        let mut inv = Inventory::default();
+        let mut inv = Inventory {
+            detected: self.detect_tools(),
+            ..Default::default()
+        };
         if let Some(dir) = project {
             let root = dir
                 .ancestors()
@@ -560,7 +714,7 @@ impl Roots {
             for d in ancestors {
                 let here = d == dir;
                 let edge = here || d == root;
-                let mut shared = vec![ANTI];
+                let mut shared = vec![CURSOR, ANTI];
                 if edge {
                     shared.push(COPILOT);
                 }
@@ -592,6 +746,22 @@ impl Roots {
                         .insert(CLAUDE, shared.canonicalize().unwrap_or(shared));
                 }
                 inv.add(d.join("CLAUDE.local.md"), "instruction", &[CLAUDE], None);
+                let cursor_fallback = here
+                    && d.join("AGENTS.md").exists()
+                    && !d.join(".cursor/rules/general.md").exists();
+                inv.add(
+                    d.join(".cursor/rules/general.md"),
+                    "instruction",
+                    &[CURSOR],
+                    (here && !cursor_fallback).then_some(CURSOR),
+                );
+                if cursor_fallback {
+                    let shared = d.join("AGENTS.md");
+                    inv.destinations
+                        .insert(CURSOR, shared.canonicalize().unwrap_or(shared));
+                }
+                inv.add(d.join(".cursorrules"), "instruction", &[CURSOR], None);
+                inv.folder(d.join(".cursor/rules"), "instruction", &[CURSOR], 4, Some(root));
                 let mut gemini = vec![ANTI];
                 if edge {
                     gemini.push(COPILOT);
@@ -640,11 +810,12 @@ impl Roots {
                 inv.folder(
                     d.join(".agents/skills"),
                     "skill",
-                    &[CODEX, ANTI, COPILOT],
+                    &[CODEX, CURSOR, ANTI, COPILOT],
                     0,
                     Some(root),
                 );
                 inv.folder(d.join(".claude/skills"), "skill", &claude, 0, Some(root));
+                inv.folder(d.join(".cursor/skills"), "skill", &[CURSOR], 0, Some(root));
                 inv.folder(d.join(".github/skills"), "skill", &[COPILOT], 0, Some(root));
                 inv.folder(d.join(".agent/skills"), "skill", &[ANTI], 0, Some(root));
             }
@@ -652,6 +823,7 @@ impl Roots {
         } else {
             inv.editable = self.editable();
             let g = self.real(self.home.join(".gemini"));
+            let cur = self.real(self.home.join(".cursor"));
             let cop = &self.copilot;
             inv.codex(&self.codex, true, &[]);
             inv.add(
@@ -659,6 +831,12 @@ impl Roots {
                 "instruction",
                 &[CLAUDE],
                 Some(CLAUDE),
+            );
+            inv.add(
+                cur.join("rules/general.md"),
+                "instruction",
+                &[CURSOR],
+                Some(CURSOR),
             );
             inv.add(
                 cop.join("copilot-instructions.md"),
@@ -673,19 +851,26 @@ impl Roots {
             inv.styles = self.real(self.claude.join("output-styles"));
             inv.folder(inv.styles.clone(), "style", &[CLAUDE], 0, None);
             inv.folder(self.claude.join("rules"), "instruction", &[CLAUDE], 8, None);
+            inv.folder(cur.join("rules"), "instruction", &[CURSOR], 4, None);
             inv.folder(cop.join("instructions"), "instruction", &[COPILOT], 8, None);
             inv.folder(g.join("config/rules"), "instruction", &[ANTI], 0, None);
             let mut skills = |dir: PathBuf, readers: &[&'static str]| {
                 inv.folder(self.real(dir), "skill", readers, 0, None)
             };
-            skills(self.home.join(".agents/skills"), &[CODEX, ANTI, COPILOT]);
+            skills(
+                self.home.join(".agents/skills"),
+                &[CODEX, CURSOR, ANTI, COPILOT],
+            );
             skills(self.codex.join("skills"), &[CODEX]);
             skills(self.claude.join("skills"), &[CLAUDE]);
+            skills(cur.join("skills"), &[CURSOR]);
             skills(cop.join("skills"), &[COPILOT]);
             for folder in ["config/skills", "antigravity-cli/skills", "skills"] {
                 skills(g.join(folder), &[ANTI]);
             }
+            inv.dotfiles = self.detect_dotfiles();
         }
+        inv.mcps = mcp::scan(self, project, &mut inv.alerts);
         inv.follow_imports(&self.home);
         inv.active_style = project
             .iter()

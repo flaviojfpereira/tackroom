@@ -68,7 +68,7 @@ fn edit(path: &Path, before: Option<&str>, after: &str) -> Edit {
 fn discovery_never_creates_harness_files() {
     let f = Fixture::new();
     let inv = f.0.snapshot("").unwrap().inventory;
-    assert_eq!(inv.destinations.len(), 4);
+    assert_eq!(inv.destinations.len(), 5);
     assert_eq!(fs::read_dir(&f.0.roots.home).unwrap().count(), 0);
     assert!(f.0.snapshot("/").is_err());
 }
@@ -100,7 +100,7 @@ fn project_uses_selected_folder_and_ancestors_only() {
     let inv = f.0.snapshot(dir.to_str().unwrap()).unwrap().inventory;
     assert!(inv.files.contains_key(&parent));
     assert!(!inv.files.contains_key(&unknown));
-    assert_eq!(inv.files[&child].readers.len(), 4);
+    assert_eq!(inv.files[&child].readers.len(), 5);
     assert_eq!(inv.destinations["Codex"], inv.destinations["Claude Code"]);
 }
 
@@ -806,7 +806,7 @@ fn links_and_imports_count_as_reading() {
         }
         s.remember(repo).unwrap();
         let inv = s.snapshot(repo.to_str().unwrap()).unwrap().inventory;
-        assert_eq!(inv.files[&agents].readers.len(), 4, "{mode}");
+        assert_eq!(inv.files[&agents].readers.len(), 5, "{mode}");
         assert!(inv.alerts.is_empty(), "{:?}", inv.alerts);
         assert!(inv.files[&inv.destinations["Claude Code"]].locked.is_none());
         if mode == "link" {
@@ -1081,7 +1081,7 @@ fn a_linked_skills_folder_is_read_by_both_tools() {
     )
     .unwrap();
     let inv = f.0.snapshot("").unwrap().inventory;
-    assert_eq!(inv.files[&p].readers.len(), 4);
+    assert_eq!(inv.files[&p].readers.len(), 5);
     assert!(inv.files[&p].locked.is_none() && inv.alerts.is_empty());
 }
 
@@ -1268,7 +1268,7 @@ fn a_profile_turns_skills_off_and_gives_them_back() {
         off.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(),
         ["build", "talk"]
     );
-    assert_eq!(off[0].readers.len(), 4);
+    assert_eq!(off[0].readers.len(), 5);
     assert!(s.snapshot("").unwrap().workspace.off.is_empty());
 
     commit(s, request(s, "switch", 2));
@@ -1282,11 +1282,11 @@ fn a_profile_turns_skills_off_and_gives_them_back() {
     );
     assert!(talk.exists(), "only the link goes, not what it points to");
     let daily = s.view("", 1).unwrap().inventory;
-    assert_eq!(daily.files[build].readers.len(), 4);
+    assert_eq!(daily.files[build].readers.len(), 5);
     assert_eq!(daily.files[build].aliases.len(), 1);
     assert_eq!(
         daily.files[talk].readers,
-        ["Codex", "Antigravity", "Copilot"]
+        ["Codex", "Cursor", "Antigravity", "Copilot"]
     );
 
     let off = s.snapshot("").unwrap().workspace.off;
@@ -1314,7 +1314,7 @@ fn turning_a_skill_off_leaves_other_profiles_alone() {
     commit(s, request(s, "switch", 2));
     assert!(!build.exists());
     let other = s.view("", 3).unwrap();
-    assert_eq!(other.inventory.files[build].readers.len(), 4);
+    assert_eq!(other.inventory.files[build].readers.len(), 5);
     assert!(other.workspace.off.is_empty());
 
     commit(
@@ -1527,4 +1527,384 @@ fn only_an_archived_profile_can_be_deleted() {
         s.view("", 3).unwrap().workspace.draft,
         "ids are never reused"
     );
+}
+
+#[test]
+fn starters_are_drafts_and_switching_back_restores_the_original() {
+    let catalog: serde_json::Value =
+        serde_json::from_str(include_str!("../../src/starters.json")).unwrap();
+    let mut names = std::collections::HashSet::new();
+    for template in catalog["profiles"].as_array().unwrap() {
+        let name = template["name"].as_str().unwrap();
+        assert!(names.insert(name));
+        let expected = template["skills"].as_array().unwrap();
+        assert!(expected.len() >= 2);
+        let f = Fixture::new();
+        let file = f.put("codex-user/AGENTS.md", "# Original\r\n");
+        let s = &f.0;
+        commit(
+            s,
+            Request {
+                starter: name.into(),
+                name: name.into(),
+                ..request(s, "duplicate", 1)
+            },
+        );
+        let draft = s.view("", 2).unwrap();
+        assert_eq!(draft.workspace.active, 1);
+        assert!(draft.workspace.draft);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# Original\r\n");
+        let skills: Vec<_> = draft
+            .inventory
+            .files
+            .values()
+            .filter(|v| v.kind == "skill")
+            .collect();
+        assert_eq!(skills.len(), expected.len() * 2);
+        for id in expected {
+            let id = id.as_str().unwrap();
+            let definition = &catalog["skills"][id];
+            let slug = format!("tackroom-{id}");
+            let mut readers = std::collections::HashSet::new();
+            for skill in skills.iter().filter(|s| s.name == slug) {
+                assert!(skill.warning.is_none() && !skill.path.exists());
+                assert_eq!(skill.description, definition["trigger"]);
+                assert_eq!(
+                    skill
+                        .path
+                        .parent()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    slug
+                );
+                for step in definition["steps"].as_array().unwrap() {
+                    assert!(
+                        skill
+                            .text
+                            .as_ref()
+                            .unwrap()
+                            .contains(step.as_str().unwrap())
+                    );
+                }
+                readers.extend(skill.readers.iter().copied());
+            }
+            assert_eq!(readers.len(), 5, "{slug}");
+        }
+        let style = draft
+            .inventory
+            .files
+            .values()
+            .find(|item| item.kind == "style")
+            .unwrap();
+        assert!(!style.path.exists());
+        assert_eq!(style.readers, ["Claude Code"]);
+        assert!(
+            style
+                .text
+                .as_ref()
+                .unwrap()
+                .contains("keep-coding-instructions: true")
+        );
+        for path in draft.inventory.destinations.values() {
+            assert!(
+                draft.inventory.files[path]
+                    .text
+                    .as_ref()
+                    .unwrap()
+                    .contains(name)
+            );
+        }
+        commit(s, request(s, "switch", 2));
+        assert!(fs::read_to_string(&file).unwrap().contains(name));
+        assert!(skills.iter().all(|v| v.path.exists()));
+        assert!(
+            fs::read_to_string(&style.path)
+                .unwrap()
+                .contains(template["style"]["text"].as_str().unwrap())
+        );
+        assert!(!s.roots.claude.join("settings.json").exists());
+        commit(s, request(s, "switch", 1));
+        assert!(!style.path.exists());
+        assert_eq!(fs::read_to_string(file).unwrap(), "# Original\r\n");
+        assert!(skills.iter().all(|v| !v.path.exists()));
+    }
+}
+
+#[test]
+fn starter_respects_shared_roots_and_never_replaces_a_skill() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let root = s.roots.home.join(".agents/skills");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&s.roots.claude).unwrap();
+    std::os::unix::fs::symlink(&root, s.roots.claude.join("skills")).unwrap();
+    let starter = || Request {
+        starter: "Debugging".into(),
+        name: "Trial".into(),
+        ..request(s, "duplicate", 1)
+    };
+    let preview = s.preview(starter()).unwrap();
+    let changes = serde_json::to_value(&preview.changes).unwrap();
+    let entry = changes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["path"] == root.join("tackroom-trace-failure").to_str().unwrap())
+        .unwrap();
+    assert_eq!(entry["readers"].as_array().unwrap().len(), 5);
+    let skill = f.put(".agents/skills/tackroom-trace-failure/SKILL.md", DOC);
+    assert!(s.confirm(preview.token).is_err());
+    assert!(s.preview(starter()).is_err());
+    assert_eq!(fs::read_to_string(skill).unwrap(), DOC);
+    assert_eq!(s.snapshot("").unwrap().workspace.profiles.len(), 1);
+}
+
+#[test]
+fn starter_writes_the_imported_destination_once() {
+    let f = Fixture::new();
+    let claude = f.put(".claude/CLAUDE.md", "@~/codex-user/AGENTS.md\n");
+    let codex = f.put("codex-user/AGENTS.md", "Shared\n");
+    let s = &f.0;
+    commit(
+        s,
+        Request {
+            starter: "Test first".into(),
+            name: "Trial".into(),
+            ..request(s, "duplicate", 1)
+        },
+    );
+    let draft = s.view("", 2).unwrap();
+    let files = draft.inventory.files;
+    assert_eq!(
+        files[&claude].text.as_deref(),
+        Some("@~/codex-user/AGENTS.md\n")
+    );
+    assert!(
+        files[&codex]
+            .text
+            .as_ref()
+            .unwrap()
+            .contains("## Test first")
+    );
+    assert_eq!(files[&codex].readers.len(), 2);
+}
+
+#[test]
+fn template_selection_preserves_a_conflicting_style_and_rejects_empty_sets() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let style = f.put(
+        ".claude/output-styles/tackroom-plain-explanation.md",
+        "My version",
+    );
+    let starter = |omit: &[&str]| Request {
+        starter: "Grug".into(),
+        name: "Trace".into(),
+        omit: omit.iter().map(|s| s.to_string()).collect(),
+        ..request(s, "duplicate", 1)
+    };
+    assert!(
+        s.preview(starter(&[]))
+            .is_err_and(|e| e.contains("Already exists"))
+    );
+    let all = [
+        "style",
+        "instructions",
+        "test-the-abstraction",
+        "trace-the-path",
+    ];
+    assert!(s.preview(starter(&all)).is_err());
+    commit(s, starter(&all[..3]));
+    let draft = s.view("", 2).unwrap();
+    assert_eq!(
+        draft.inventory.files[&style].text.as_deref(),
+        Some("My version")
+    );
+    let changes = serde_json::to_value(&draft.workspace.changes).unwrap();
+    let entries = changes.as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| {
+        entry["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("tackroom-trace-the-path")
+    }));
+    assert_eq!(fs::read_to_string(style).unwrap(), "My version");
+}
+
+#[test]
+fn mcp_save_copy_toggle_and_profile_switch_preserves_other_settings() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let claude_json = f.put(
+        ".claude.json",
+        "{\n  \"numStartups\": 42,\n  \"mcpServers\": {\n    \"docs\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"docs-mcp\"],\n      \"env\": { \"API_KEY\": \"secret-123\" }\n    }\n  }\n}\n",
+    );
+    let codex_toml = f.put(
+        "codex-user/config.toml",
+        "# Keep my comment\nmodel = \"gpt-5\"\n",
+    );
+    let inv = s.snapshot("").unwrap().inventory;
+    assert_eq!(inv.mcps.len(), 1);
+    assert_eq!(inv.mcps[0].name, "docs");
+    assert_eq!(inv.mcps[0].env_keys, ["API_KEY"]);
+
+    // Copy docs from Claude Code (JSON) -> Codex (TOML) preserving comment + env secret
+    commit(
+        s,
+        Request {
+            name: "docs".into(),
+            source_agent: "Claude Code".into(),
+            agent: "Codex".into(),
+            ..request(s, "mcp copy", 0)
+        },
+    );
+    let toml_text = fs::read_to_string(&codex_toml).unwrap();
+    assert!(toml_text.contains("# Keep my comment"));
+    assert!(toml_text.contains("model = \"gpt-5\""));
+    assert!(toml_text.contains("secret-123"));
+
+    // Duplicate into a Focus draft and turn off docs for Claude Code there
+    duplicate(s);
+    commit(
+        s,
+        Request {
+            name: "docs".into(),
+            agent: "Claude Code".into(),
+            ..request(s, "mcp off", 2)
+        },
+    );
+    // Live file stays untouched while Focus is a draft
+    assert!(fs::read_to_string(&claude_json).unwrap().contains("docs-mcp"));
+    let draft = s.view("", 2).unwrap();
+    assert!(draft.inventory.mcps.iter().all(|m| m.agent != "Claude Code"));
+    assert_eq!(draft.workspace.off_mcps.len(), 1);
+
+    // Claude Code updates unrelated session state externally before switching
+    let updated = fs::read_to_string(&claude_json)
+        .unwrap()
+        .replace("42", "99");
+    fs::write(&claude_json, updated).unwrap();
+
+    // Switch to Focus: removes docs while preserving numStartups: 99!
+    commit(s, request(s, "switch", 2));
+    let live_after = fs::read_to_string(&claude_json).unwrap();
+    assert!(live_after.contains("\"numStartups\": 99"));
+    assert!(!live_after.contains("docs-mcp"));
+
+    // Switch back to Daily: restores docs with its exact env secret while keeping numStartups: 99!
+    commit(s, request(s, "switch", 1));
+    let restored = fs::read_to_string(&claude_json).unwrap();
+    assert!(restored.contains("\"numStartups\": 99"));
+    assert!(restored.contains("secret-123"));
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_instruction_linking_via_import_and_symlink() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let codex = f.put("codex-user/AGENTS.md", "# Shared\n\n- Be concise.\n");
+
+    // Link Claude Code via @import
+    commit(
+        s,
+        Request {
+            paths: vec![codex.clone()],
+            agent: "Claude Code".into(),
+            ..request(s, "link instruction", 0)
+        },
+    );
+    let claude = s.roots.claude.join("CLAUDE.md");
+    assert!(fs::read_to_string(&claude).unwrap().contains("@~/codex-user/AGENTS.md"));
+    let inv = s.snapshot("").unwrap().inventory;
+    assert!(inv.files[&codex].readers.contains(&"Claude Code"));
+
+    // Link Antigravity via symlink
+    commit(
+        s,
+        Request {
+            paths: vec![codex.clone()],
+            agent: "Antigravity".into(),
+            ..request(s, "link instruction", 0)
+        },
+    );
+    let gemini = s.roots.home.join(".gemini/GEMINI.md");
+    assert!(gemini.is_symlink());
+    let inv2 = s.snapshot("").unwrap().inventory;
+    assert!(inv2.files[&codex].readers.contains(&"Antigravity"));
+
+    // Undo removes only the symlink, preserving AGENTS.md
+    let op = s.snapshot("").unwrap().workspace.groups[0].id;
+    commit(
+        s,
+        Request {
+            id: op,
+            ..request(s, "undo", 0)
+        },
+    );
+    assert!(!gemini.exists() && !gemini.is_symlink());
+    assert!(codex.is_file());
+}
+
+#[test]
+fn cursor_discovery_dotfiles_and_auto_projects() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let repo = f.put("work/app/.git/HEAD", "ref: refs/heads/main\n");
+    let app_dir = repo.parent().unwrap().parent().unwrap().to_path_buf();
+    f.put(".cursor/rules/style.mdc", "---\nalwaysApply: true\n---\nUse strict types.\n");
+    f.put(".cursor/skills/lint/SKILL.md", DOC);
+    f.put("dotfiles/.git/HEAD", "ref: refs/heads/main\n");
+    f.put("dotfiles/claude/CLAUDE.md", "# Dotfiles\n");
+    std::os::unix::fs::symlink(
+        s.roots.home.join("dotfiles/claude"),
+        &s.roots.claude,
+    )
+    .unwrap();
+    f.put(
+        ".claude.json",
+        &serde_json::json!({
+            "projects": { app_dir.to_str().unwrap(): {} }
+        })
+        .to_string(),
+    );
+    let snap = s.snapshot("").unwrap();
+    assert!(snap.inventory.detected.contains(&"Cursor"));
+    assert!(snap.inventory.detected.contains(&"Claude Code"));
+    assert_eq!(snap.inventory.dotfiles.len(), 1);
+    assert_eq!(snap.inventory.dotfiles[0].name, "dotfiles");
+    assert_eq!(snap.inventory.dotfiles[0].branch, "main");
+    assert!(snap.recent.iter().any(|p| p.path == app_dir.to_str().unwrap() && p.auto));
+
+    // Forgetting an auto-discovered project hides it permanently
+    s.manage(&Request {
+        paths: vec![app_dir.clone()],
+        ..request(s, "forget", 0)
+    })
+    .unwrap();
+    assert!(!s.snapshot("").unwrap().recent.iter().any(|p| p.path == app_dir.to_str().unwrap()));
+}
+
+#[test]
+fn portable_export_redacts_secrets_and_imports_as_draft() {
+    let f = Fixture::new();
+    let s = &f.0;
+    let claude = f.put(".claude/CLAUDE.md", "# Live\n");
+    f.put(
+        ".claude.json",
+        r#"{"mcpServers":{"db":{"command":"db-mcp","env":{"DB_PASS":"top-secret"}}}}"#,
+    );
+    let raw = crate::export::export_json(s, 0, false).unwrap();
+    assert!(!raw.contains("top-secret"));
+    assert!(raw.contains("DB_PASS"));
+
+    let modified = raw.replace("# Live", "# Imported");
+    let draft_id = crate::export::import_json(s, &modified, "New Mac").unwrap();
+    assert_eq!(fs::read_to_string(&claude).unwrap(), "# Live\n");
+    let draft = s.view("", draft_id).unwrap();
+    assert_eq!(draft.inventory.files[&claude].text.as_deref(), Some("# Imported\n"));
 }

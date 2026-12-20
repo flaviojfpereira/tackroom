@@ -1,6 +1,7 @@
 use crate::{
     bundle::{Image, replace, space},
     discovery::{Inventory, Item, Roots, metadata, modular, read},
+    mcp::{self, McpEntry, McpSpec, OffMcp},
     store::{Edit, Store, check_parents, error, location},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -13,6 +14,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, String>;
 type Files = BTreeMap<PathBuf, Image>;
+pub type McpOverrides = BTreeMap<String, BTreeMap<String, Option<McpSpec>>>;
 
 pub fn migrate(db: &Connection) -> Result<()> {
     let version: i64 = db
@@ -83,6 +85,12 @@ struct State {
     /// What a skill looked like when it was turned off here, so it can come back.
     #[serde(default)]
     off: Files,
+    /// Per-agent surgical MCP server overrides for this profile (Some = add/update, None = remove).
+    #[serde(default)]
+    mcp_overrides: McpOverrides,
+    /// Full MCP specs turned off in this profile so turning them back on restores env vars too.
+    #[serde(default)]
+    mcp_off: BTreeMap<String, BTreeMap<String, McpSpec>>,
 }
 impl State {
     fn map_paths(&mut self, storing: bool) -> Result<()> {
@@ -137,8 +145,8 @@ impl State {
 #[derive(Serialize)]
 pub struct Profile {
     pub id: i64,
-    name: String,
-    archived: bool,
+    pub name: String,
+    pub archived: bool,
     revision: i64,
     parent: Option<i64>,
 }
@@ -179,6 +187,7 @@ pub struct Workspace {
     pub profiles: Vec<Profile>,
     pub personal: Vec<Profile>,
     pub off: Vec<Off>,
+    pub off_mcps: Vec<OffMcp>,
     pub active: i64,
     pub selected: i64,
     pub draft: bool,
@@ -187,7 +196,7 @@ pub struct Workspace {
     pub recovery: Option<String>,
     pub groups: Vec<Group>,
     storage: i64,
-    active_name: String,
+    pub active_name: String,
 }
 impl Workspace {
     pub fn history_key(&self, scope: &str) -> String {
@@ -202,12 +211,18 @@ impl Workspace {
 #[serde(default)]
 pub struct Request {
     pub kind: String,
+    pub starter: String,
+    pub omit: Vec<String>,
     pub scope: String,
     pub profile: i64,
     pub source: i64,
     pub generation: i64,
     pub name: String,
     pub agent: String,
+    pub agents: Vec<String>,
+    pub source_agent: String,
+    pub mcp: Option<McpSpec>,
+    pub remove_env: Vec<String>,
     pub paths: Vec<PathBuf>,
     pub edits: Vec<Edit>,
     pub id: i64,
@@ -262,13 +277,22 @@ impl Plan {
             "restore" => "Restored ",
             "undo" => "Undid ",
             "copy" => "Copied ",
+            "link instruction" => "Linked ",
             "skill off" => "Turned off ",
             "skill on" => "Turned on ",
+            "mcp save" => "Saved MCP · ",
+            "mcp copy" => "Copied MCP · ",
+            "mcp off" => "Turned off MCP · ",
+            "mcp on" => "Turned on MCP · ",
+            "mcp remove" => "Removed MCP · ",
             "switch" => "Switched profile · ",
             "import" => "Updated from the live files · ",
             "promote" => "Copied from a profile · ",
             _ => "",
         };
+        if self.kind.starts_with("mcp ") && !self.name.is_empty() {
+            return format!("{what}{}", self.name);
+        }
         let more = names.len().saturating_sub(3);
         format!(
             "{what}{}{}",
@@ -408,9 +432,11 @@ fn decode<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T> {
     serde_json::from_slice(data).map_err(error)
 }
 
-/// Every text file in a profile ends in .md, so anything else is a skill folder.
+/// Text files managed by profiles end in .md, .mdc, .json or .toml; anything else is a skill folder.
 fn is_skill(p: &Path) -> bool {
-    p.extension().is_none_or(|e| e != "md")
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_none_or(|e| !matches!(e, "md" | "mdc" | "json" | "toml"))
 }
 /// The folder a skill entry stands for: itself, or where its link leads.
 fn own_folder(p: &Path, img: &Image) -> PathBuf {
@@ -431,7 +457,7 @@ fn managed(p: &Path) -> Result<Image> {
     }
     match &img {
         Image::Missing => (),
-        Image::Link(_) if skill => (),
+        Image::Link(_) => (),
         Image::File(bytes, _)
             if !skill
                 && bytes.len() <= crate::discovery::MAX_BYTES as usize
@@ -533,6 +559,134 @@ fn turned_off(state: &State, now: impl Fn(&Path) -> Result<Image>) -> BTreeMap<P
     }
     out
 }
+
+#[derive(Deserialize)]
+struct Catalog {
+    profiles: Vec<Starter>,
+    skills: BTreeMap<String, StarterSkill>,
+}
+
+#[derive(Deserialize)]
+struct Starter {
+    name: String,
+    rule: String,
+    skills: Vec<String>,
+    style: StarterStyle,
+}
+
+#[derive(Deserialize)]
+struct StarterStyle {
+    slug: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct StarterSkill {
+    trigger: String,
+    steps: Vec<String>,
+}
+
+fn add_starter(store: &Store, inv: &Inventory, files: &mut Files, request: &Request) -> Result<()> {
+    let catalog: Catalog = decode(include_bytes!("../../src/starters.json"))?;
+    let starter = catalog
+        .profiles
+        .iter()
+        .find(|s| s.name == request.starter)
+        .ok_or("Unknown starter")?;
+    let include = |key: &str| !request.omit.iter().any(|id| id == key);
+    if include("instructions") {
+        add_instructions(inv, files, starter)?;
+    } else if !include("style") && !starter.skills.iter().any(|id| include(id)) {
+        return Err("Select at least one item or choose Copy only".into());
+    }
+    let mut add = |path: PathBuf, image: Image| -> Result<()> {
+        if files.contains_key(&path) || Image::load(&path)? != Image::Missing {
+            return Err(format!(
+                "Already exists · {}. Deselect it to keep your version.",
+                path.display()
+            ));
+        }
+        files.insert(path, image);
+        Ok(())
+    };
+    if include("style") {
+        let slug = format!("tackroom-{}", starter.style.slug);
+        let style = format!(
+            "---\nname: {slug}\nkeep-coding-instructions: true\n---\n\n{}\n",
+            starter.style.text
+        );
+        add(
+            inv.styles.join(format!("{slug}.md")),
+            Image::File(style.into_bytes(), 0o600),
+        )?;
+    }
+    // Codex, Antigravity and Copilot share the personal .agents skill root.
+    let roots = [
+        store.roots.real(store.roots.claude.join("skills")),
+        store.roots.real(store.roots.home.join(".agents/skills")),
+    ]
+    .into_iter()
+    .collect::<std::collections::BTreeSet<_>>();
+    for id in starter.skills.iter().filter(|id| include(id)) {
+        let skill = catalog.skills.get(id).ok_or("Unknown template skill")?;
+        let slug = format!("tackroom-{id}");
+        let steps = skill
+            .steps
+            .iter()
+            .enumerate()
+            .map(|(i, step)| format!("{}. {step}\n", i + 1))
+            .collect::<String>();
+        let description = serde_json::to_string(&skill.trigger).map_err(error)?;
+        let body = format!("---\nname: {slug}\ndescription: {description}\n---\n\n{steps}");
+        let folder = Image::Folder(
+            BTreeMap::from([("SKILL.md".into(), Image::File(body.into_bytes(), 0o600))]),
+            0o700,
+        );
+        for root in &roots {
+            add(root.join(&slug), folder.clone())?;
+        }
+    }
+    Ok(())
+}
+
+fn add_instructions(inv: &Inventory, files: &mut Files, starter: &Starter) -> Result<()> {
+    let paths: HashSet<_> = inv.destinations.values().collect();
+    for p in &paths {
+        // Claude follows imports. Other tools still need their own destination written.
+        if inv.readers(p) == ["Claude Code"]
+            && paths.iter().any(|other| {
+                inv.files
+                    .get(*other)
+                    .is_some_and(|item| item.imported_by.contains(p))
+            })
+        {
+            continue;
+        }
+        let img = files
+            .get_mut(*p)
+            .ok_or_else(|| format!("Cannot add rules to {}", p.display()))?;
+        let original = img.text().unwrap_or_default();
+        let gap = if original.is_empty() {
+            ""
+        } else if original.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let extra = format!("{gap}## {}\n\n{}\n", starter.name, starter.rule);
+        let extra = if original.contains("\r\n") {
+            extra.replace('\n', "\r\n")
+        } else {
+            extra
+        };
+        if (original.len() + extra.len()) as u64 > crate::discovery::MAX_BYTES {
+            return Err(format!("Starter would exceed 1 MiB · {}", p.display()));
+        }
+        *img = img.with_text(&format!("{original}{extra}"));
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn generation(&self) -> Result<i64> {
         self.db
@@ -562,6 +716,8 @@ impl Store {
                 files: Files::new(),
                 base: Files::new(),
                 off: Files::new(),
+                mcp_overrides: BTreeMap::new(),
+                mcp_off: BTreeMap::new(),
             }
         };
         if s.roots != self.roots {
@@ -616,6 +772,69 @@ impl Store {
                 }
             }
             overlay(inv, state);
+            if scope.is_empty() && !state.mcp_overrides.is_empty() {
+                for (agent_name, servers) in &state.mcp_overrides {
+                    let Some(&agent) = mcp::all_agents().iter().find(|a| **a == agent_name.as_str()) else {
+                        continue;
+                    };
+                    let Ok((path, format)) = mcp::config_path(&self.roots, None, agent) else {
+                        continue;
+                    };
+                    let before_text = read(&path).ok().flatten();
+                    let mut after_text = before_text.clone().unwrap_or_default();
+                    let mut touched = false;
+                    for (srv, spec) in servers {
+                        if let Ok(next) = mcp::patch_text(Some(&after_text), format, srv, spec.as_ref())
+                            && next != after_text
+                        {
+                            after_text = next;
+                            touched = true;
+                        }
+                        inv.mcps.retain(|m| !(m.agent == agent && m.name == *srv));
+                        if let Some(s) = spec {
+                            inv.mcps.push(McpEntry::from_spec(
+                                srv.clone(),
+                                agent,
+                                path.clone(),
+                                s,
+                                None,
+                            ));
+                        }
+                    }
+                    if touched && before_text.as_deref() != Some(after_text.as_str()) {
+                        let before_img = before_text
+                            .map(|t| Image::File(t.into_bytes(), 0o600))
+                            .unwrap_or(Image::Missing);
+                        let after_img = Image::File(after_text.into_bytes(), 0o600);
+                        changes.push(
+                            Delta {
+                                before: before_img,
+                                after: after_img,
+                                base: None,
+                                readers: vec![agent.into()],
+                            }
+                            .view(&path),
+                        );
+                    }
+                }
+            }
+        }
+        let mut off_mcps = vec![];
+        if let Some(s) = state.as_ref() {
+            for (agent, map) in &s.mcp_off {
+                for (name, spec) in map {
+                    if inv.mcps.iter().any(|m| m.agent == agent && m.name == *name) {
+                        continue;
+                    }
+                    off_mcps.push(OffMcp {
+                        name: name.clone(),
+                        agent: agent.clone(),
+                        transport: spec.transport.clone(),
+                        command: spec.command.clone(),
+                        url: spec.url.clone(),
+                    });
+                }
+            }
         }
         let off = state
             .iter()
@@ -688,6 +907,7 @@ impl Store {
             profiles: list(scope)?,
             personal: list("")?,
             off,
+            off_mcps,
             active,
             selected,
             draft,
@@ -785,6 +1005,31 @@ impl Store {
             self.db
                 .execute("DELETE FROM projects WHERE path=?", [path])
                 .map_err(error)?;
+            self.db
+                .execute("INSERT OR REPLACE INTO hidden_projects(path) VALUES(?)", [path])
+                .map_err(error)?;
+            return Ok(());
+        }
+        if req.kind == "show tool" || req.kind == "hide tool" {
+            let tool = req.agent.as_str();
+            if !mcp::all_agents().contains(&tool) {
+                return Err("Choose a tool".into());
+            }
+            let mut enabled = self.setting_list("enabled_tools")?;
+            let mut hidden = self.setting_list("hidden_tools")?;
+            if req.kind == "show tool" {
+                hidden.retain(|t| t != tool);
+                if !enabled.iter().any(|t| t == tool) {
+                    enabled.push(tool.to_owned());
+                }
+            } else {
+                enabled.retain(|t| t != tool);
+                if !hidden.iter().any(|t| t == tool) {
+                    hidden.push(tool.to_owned());
+                }
+            }
+            self.set_setting_list("enabled_tools", &enabled)?;
+            self.set_setting_list("hidden_tools", &hidden)?;
             return Ok(());
         }
         let name = req.name.trim();
@@ -893,9 +1138,16 @@ impl Store {
         match r.kind.as_str() {
             "duplicate" => {
                 self.check_name(&r.scope, &plan.name, 0)?;
-                let (mut files, mut off) = state
+                let (mut files, mut off, mcp_overrides, mcp_off) = state
                     .as_ref()
-                    .map(|s| (s.files.clone(), s.off.clone()))
+                    .map(|s| {
+                        (
+                            s.files.clone(),
+                            s.off.clone(),
+                            s.mcp_overrides.clone(),
+                            s.mcp_off.clone(),
+                        )
+                    })
                     .unwrap_or_default();
                 if state.is_none() {
                     if r.scope.is_empty() {
@@ -928,6 +1180,16 @@ impl Store {
                     }
                     files.insert(dir.into(), bundle);
                 }
+                let mut base = files.clone();
+                if !r.starter.is_empty() {
+                    if !r.scope.is_empty() || draft != 0 {
+                        return Err("Choose a starter from the active personal profile".into());
+                    }
+                    add_starter(self, &inv, &mut files, r)?;
+                    for p in files.keys() {
+                        base.entry(p.clone()).or_default();
+                    }
+                }
                 for (p, img) in &files {
                     plan.changes.insert(
                         p.clone(),
@@ -952,9 +1214,11 @@ impl Store {
                                 .into(),
                         )
                     },
-                    base: files.clone(),
+                    base,
                     files,
                     off,
+                    mcp_overrides,
+                    mcp_off,
                 });
                 plan.notes.push("Stays on this Mac, not encrypted. Settings, passwords and hooks are never included.".into());
             }
@@ -968,7 +1232,7 @@ impl Store {
                     if r.edits.is_empty() || r.edits.iter().any(|e| e.restore.is_none()) {
                         return Err("Choose saved revisions".into());
                     }
-                    for chunk in r.edits.chunks(4) {
+                    for chunk in r.edits.chunks(8) {
                         self.validate(&key, &inv, chunk)?
                     }
                 } else {
@@ -1044,6 +1308,286 @@ impl Store {
                             readers: readers(&inv, p),
                         },
                     );
+                }
+                if r.kind == "switch" && r.scope.is_empty() {
+                    let leaving_existing = self.state("", active)?;
+                    let mut agents_to_patch = BTreeMap::<String, BTreeMap<String, Option<McpSpec>>>::new();
+                    for (agent, servers) in &s.mcp_overrides {
+                        agents_to_patch
+                            .entry(agent.clone())
+                            .or_default()
+                            .extend(servers.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    }
+                    for (agent, servers) in &leaving_existing.mcp_overrides {
+                        let entry = agents_to_patch.entry(agent.clone()).or_default();
+                        for (srv, spec) in servers {
+                            if !entry.contains_key(srv) {
+                                // Only revert entries that were explicitly overridden on leaving if target has no opinion
+                                let _ = spec;
+                            }
+                        }
+                    }
+                    for (agent_name, servers) in agents_to_patch {
+                        let Ok((path, format)) = mcp::config_path(&self.roots, None, &agent_name) else {
+                            continue;
+                        };
+                        let before_img = Image::load(&path)?;
+                        let before_text = before_img.text().map(String::from);
+                        let mut after_text = before_text.clone().unwrap_or_default();
+                        for (srv, spec) in &servers {
+                            after_text = mcp::patch_text(Some(&after_text), format, srv, spec.as_ref())?;
+                        }
+                        let after_img = before_img.with_text(&after_text);
+                        if before_img != after_img {
+                            plan.changes.insert(
+                                path,
+                                Delta {
+                                    before: before_img,
+                                    after: after_img,
+                                    base: None,
+                                    readers: vec![agent_name],
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            "link instruction" => {
+                let source = r.paths.first().ok_or("Select a source instruction")?;
+                let src_item = inv
+                    .files
+                    .get(source)
+                    .filter(|i| i.kind == "instruction" && i.text.is_some())
+                    .ok_or("Source instruction does not exist yet")?;
+                let dest = inv
+                    .destinations
+                    .get(r.agent.as_str())
+                    .ok_or("Choose a target tool")?
+                    .clone();
+                if dest == *source {
+                    return Err("Both tools already read this file".into());
+                }
+                let before = current(&dest)?;
+                if r.agent == "Claude Code" {
+                    let ref_path = if !r.scope.is_empty() {
+                        source
+                            .strip_prefix(Path::new(&r.scope))
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| source.display().to_string())
+                    } else if let Ok(rel) = source.strip_prefix(&self.roots.home) {
+                        format!("~/{}", rel.display())
+                    } else {
+                        source.display().to_string()
+                    };
+                    let existing = before.text().unwrap_or_default();
+                    let line = format!("@{ref_path}");
+                    if existing.lines().any(|l| l.trim() == line) {
+                        return Err("Claude Code already imports this file".into());
+                    }
+                    let next = if existing.trim().is_empty() {
+                        format!("{line}\n")
+                    } else {
+                        format!("{line}\n\n{existing}")
+                    };
+                    plan.notes.push(format!(
+                        "Claude Code imports {} directly — edits stay in sync automatically.",
+                        src_item.name
+                    ));
+                    plan.changes.insert(
+                        dest,
+                        Delta {
+                            before: before.clone(),
+                            after: before.with_text(&next),
+                            base: None,
+                            readers: vec!["Claude Code".into()],
+                        },
+                    );
+                } else {
+                    if plan.draft != 0 {
+                        return Err("Switch to the active profile to link instruction files, or copy instead.".into());
+                    }
+                    if before != Image::Missing && !r.replace {
+                        plan.blocks.push(format!(
+                            "{} already has instructions. Replace it with a link or keep them separate.",
+                            r.agent
+                        ));
+                    }
+                    if source.canonicalize().map_err(error)? != *source {
+                        return Err("Source file is itself a link. Link from the real file instead.".into());
+                    }
+                    plan.notes.push(format!(
+                        "One shared file · {} and {} read the same instructions. Undo removes only the link.",
+                        src_item.readers.join(", "),
+                        r.agent
+                    ));
+                    plan.changes.insert(
+                        dest,
+                        Delta {
+                            before,
+                            after: Image::Link(source.clone()),
+                            base: None,
+                            readers: vec![r.agent.clone()],
+                        },
+                    );
+                }
+            }
+            "mcp save" | "mcp off" | "mcp on" | "mcp copy" | "mcp remove" => {
+                let project_dir = (!r.scope.is_empty()).then(|| Path::new(&r.scope));
+                let srv = r.name.trim();
+                mcp::validate_name(srv)?;
+                let mut target_agents: Vec<String> = if !r.agents.is_empty() {
+                    r.agents.clone()
+                } else if !r.agent.is_empty() {
+                    vec![r.agent.clone()]
+                } else {
+                    return Err("Choose at least one tool".into());
+                };
+                target_agents.sort();
+                target_agents.dedup();
+
+                let mut active_state = if draft != 0 {
+                    Some(state.clone().ok_or("Missing draft")?)
+                } else if r.scope.is_empty() {
+                    Some(self.state("", active)?)
+                } else {
+                    None
+                };
+
+                let resolve_current_spec = |agent: &str, path: &Path, fmt: mcp::Format, st: Option<&State>| -> Result<Option<McpSpec>> {
+                    if draft != 0
+                        && let Some(s) = st
+                        && let Some(ovr) = s.mcp_overrides.get(agent).and_then(|m| m.get(srv))
+                    {
+                        return Ok(ovr.clone());
+                    }
+                    Ok(mcp::read_servers(path, fmt)?.remove(srv))
+                };
+
+                for agent in &target_agents {
+                    let (path, fmt) = mcp::config_path(&self.roots, project_dir, agent)?;
+                    let before_img = Image::load(&path)?;
+                    let mut base_text = before_img.text().map(String::from).unwrap_or_default();
+                    if draft != 0
+                        && let Some(s) = active_state.as_ref()
+                        && let Some(ovrs) = s.mcp_overrides.get(agent)
+                    {
+                        for (k, v) in ovrs {
+                            base_text = mcp::patch_text(Some(&base_text), fmt, k, v.as_ref())?;
+                        }
+                    }
+                    let existing_spec = resolve_current_spec(agent, &path, fmt, active_state.as_ref())?;
+
+                    let next_spec: Option<McpSpec> = match r.kind.as_str() {
+                        "mcp save" => {
+                            let mut incoming = r.mcp.clone().ok_or("Missing MCP configuration")?.normalized()?;
+                            if let Some(prev) = &existing_spec {
+                                // Preserve existing env values for keys the user left blank or unchanged.
+                                for (k, v) in &prev.env {
+                                    if !r.remove_env.contains(k)
+                                        && incoming.env.get(k).is_none_or(|val| val.is_empty())
+                                    {
+                                        incoming.env.insert(k.clone(), v.clone());
+                                    }
+                                }
+                            }
+                            incoming.env.retain(|k, _| !r.remove_env.contains(k));
+                            Some(incoming)
+                        }
+                        "mcp copy" => {
+                            let src_agent = if r.source_agent.is_empty() {
+                                return Err("Choose a source tool".into());
+                            } else {
+                                r.source_agent.as_str()
+                            };
+                            let (src_path, src_fmt) = mcp::config_path(&self.roots, project_dir, src_agent)?;
+                            let src_spec = resolve_current_spec(src_agent, &src_path, src_fmt, active_state.as_ref())?
+                                .ok_or("Source MCP server not found")?;
+                            if existing_spec.is_some() && !r.replace {
+                                plan.blocks.push(format!(
+                                    "{agent} already has \"{srv}\". Replace it or choose another tool."
+                                ));
+                            }
+                            if !src_spec.env.is_empty() {
+                                plan.notes.push(format!(
+                                    "Copies {} environment {} from {src_agent} into {agent}.",
+                                    src_spec.env.len(),
+                                    if src_spec.env.len() == 1 { "variable" } else { "variables" }
+                                ));
+                            }
+                            Some(src_spec)
+                        }
+                        "mcp off" => {
+                            let cur = existing_spec.clone().ok_or("This MCP server is not configured here")?;
+                            if let Some(s) = active_state.as_mut() {
+                                s.mcp_off
+                                    .entry(agent.clone())
+                                    .or_default()
+                                    .insert(srv.to_owned(), cur);
+                            }
+                            None
+                        }
+                        "mcp on" => {
+                            if let Some(mut cur) = existing_spec.clone() {
+                                cur.enabled = true;
+                                Some(cur)
+                            } else if let Some(saved) = active_state
+                                .as_ref()
+                                .and_then(|s| s.mcp_off.get(agent))
+                                .and_then(|m| m.get(srv))
+                                .cloned()
+                            {
+                                Some(McpSpec { enabled: true, ..saved })
+                            } else {
+                                return Err("No saved MCP server to turn back on".into());
+                            }
+                        }
+                        "mcp remove" => {
+                            if existing_spec.is_none() {
+                                return Err("This MCP server is not configured here".into());
+                            }
+                            None
+                        }
+                        _ => unreachable!(),
+                    };
+
+                    let after_text = mcp::patch_text(Some(&base_text), fmt, srv, next_spec.as_ref())?;
+                    let before_for_delta = if draft != 0 {
+                        if base_text.is_empty() {
+                            Image::Missing
+                        } else {
+                            Image::File(base_text.into_bytes(), 0o600)
+                        }
+                    } else {
+                        before_img.clone()
+                    };
+                    let after_img = before_for_delta.with_text(&after_text);
+                    if let Some(s) = active_state.as_mut() {
+                        if draft != 0 {
+                            s.mcp_overrides
+                                .entry(agent.clone())
+                                .or_default()
+                                .insert(srv.to_owned(), next_spec.clone());
+                        }
+                        if next_spec.is_some()
+                            && let Some(m) = s.mcp_off.get_mut(agent)
+                        {
+                            m.remove(srv);
+                        }
+                    }
+                    if before_for_delta != after_img {
+                        plan.changes.insert(
+                            path,
+                            Delta {
+                                before: before_for_delta,
+                                after: after_img,
+                                base: None,
+                                readers: vec![agent.clone()],
+                            },
+                        );
+                    }
+                }
+                if let Some(s) = active_state {
+                    plan.profile = Some(s);
                 }
             }
             "skill off" => {
@@ -1183,7 +1727,12 @@ impl Store {
                 for p in leaving
                     .files
                     .keys()
-                    .chain(plan.changes.keys())
+                    .chain(plan.changes.keys().filter(|p| {
+                        !mcp::all_agents().iter().any(|a| {
+                            mcp::config_path(&self.roots, None, a)
+                                .is_ok_and(|(mp, _)| mp == **p)
+                        })
+                    }))
                     .chain(
                         inv.files
                             .iter()
@@ -1197,6 +1746,19 @@ impl Store {
                     leaving.files.insert(p, disk);
                 }
                 leaving.base = leaving.files.clone();
+                // Record reverse MCP overrides for any MCP servers that target profile changes
+                if let Some(target_s) = state.as_ref() {
+                    for (agent, servers) in &target_s.mcp_overrides {
+                        let Ok((path, fmt)) = mcp::config_path(&self.roots, None, agent) else {
+                            continue;
+                        };
+                        let live_map = mcp::read_servers(&path, fmt).unwrap_or_default();
+                        let rev = leaving.mcp_overrides.entry(agent.clone()).or_default();
+                        for srv in servers.keys() {
+                            rev.insert(srv.clone(), live_map.get(srv).cloned());
+                        }
+                    }
+                }
                 plan.profile = Some(leaving);
             }
             plan.changes.retain(|_, d| d.before != d.after);
@@ -1206,22 +1768,24 @@ impl Store {
                 .filter(|(p, d)| r.kind != "undo" && d.gone(p))
                 .map(|(p, d)| (p.clone(), d.before.clone()))
                 .collect();
-            if plan.draft != 0 {
-                let mut s = state.ok_or("Missing draft")?;
-                for (p, d) in &plan.changes {
-                    if r.kind.starts_with("skill ") {
-                        s.base.insert(p.clone(), d.after.clone());
-                    } else if !s.files.contains_key(p) {
-                        s.base.insert(p.clone(), Image::load(p)?);
+            if !r.kind.starts_with("mcp ") {
+                if plan.draft != 0 {
+                    let mut s = state.ok_or("Missing draft")?;
+                    for (p, d) in &plan.changes {
+                        if r.kind.starts_with("skill ") {
+                            s.base.insert(p.clone(), d.after.clone());
+                        } else if !s.files.contains_key(p) {
+                            s.base.insert(p.clone(), Image::load(p)?);
+                        }
+                        s.files.insert(p.clone(), d.after.clone());
                     }
-                    s.files.insert(p.clone(), d.after.clone());
+                    s.off.extend(shelf);
+                    plan.profile = Some(s);
+                } else if plan.to == plan.from && r.scope.is_empty() && !shelf.is_empty() {
+                    let mut s = self.state("", active)?;
+                    s.off.extend(shelf);
+                    plan.profile = Some(s);
                 }
-                s.off.extend(shelf);
-                plan.profile = Some(s);
-            } else if plan.to == plan.from && r.scope.is_empty() && !shelf.is_empty() {
-                let mut s = self.state("", active)?;
-                s.off.extend(shelf);
-                plan.profile = Some(s);
             }
         }
         let bytes = plan
@@ -1255,7 +1819,7 @@ impl Store {
                 check_parents(p)?;
             }
             if matches!(d.after, Image::Link(_))
-                && !matches!(r.kind.as_str(), "copy" | "undo")
+                && !matches!(r.kind.as_str(), "copy" | "undo" | "link instruction")
                 && d.before != Image::Missing
             {
                 return Err("Cannot activate an unverified link".into());
@@ -1518,5 +2082,118 @@ impl Store {
             }
         }
         Ok(true)
+    }
+
+    pub fn profile_mcp_overrides(&self, id: i64) -> Result<McpOverrides> {
+        Ok(self.state("", id).map(|s| s.mcp_overrides).unwrap_or_default())
+    }
+
+    pub fn import_draft(
+        &self,
+        raw_name: &str,
+        instructions: BTreeMap<String, String>,
+        styles: BTreeMap<String, String>,
+        skills: BTreeMap<String, BTreeMap<String, String>>,
+        mcp_overrides: McpOverrides,
+    ) -> Result<i64> {
+        let inv = self.discover("")?;
+        let active = self.active()?;
+        let mut name = raw_name.trim().to_owned();
+        if name.is_empty() {
+            name = "Imported".into();
+        }
+        let base_name = name.clone();
+        let mut n = 2;
+        while self.check_name("", &name, 0).is_err() {
+            name = format!("{base_name} {n}");
+            n += 1;
+        }
+        let mut files = Files::new();
+        for (p, item) in &inv.files {
+            if item.in_profiles() && check_parents(p).is_ok() {
+                files.insert(p.clone(), managed(p)?);
+            }
+        }
+        let mut base = files.clone();
+        for (agent, text) in instructions {
+            if let Some(dest) = inv.destinations.get(agent.as_str()) {
+                let img = files
+                    .get(dest)
+                    .cloned()
+                    .unwrap_or(Image::Missing)
+                    .with_text(&text);
+                files.insert(dest.clone(), img);
+                base.entry(dest.clone()).or_default();
+            }
+        }
+        for (file, text) in styles {
+            if file.ends_with(".md") && !file.contains(['/', '\\']) && !file.starts_with('.') {
+                let p = inv.styles.join(file);
+                files.insert(p.clone(), Image::File(text.into_bytes(), 0o600));
+                base.entry(p).or_default();
+            }
+        }
+        let skill_roots = [
+            self.roots.real(self.roots.claude.join("skills")),
+            self.roots.real(self.roots.home.join(".agents/skills")),
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+        for (slug, entries) in skills {
+            if slug.is_empty() || slug.contains(['/', '\\']) || slug.starts_with('.') {
+                continue;
+            }
+            let mut tree = BTreeMap::new();
+            for (rel, text) in entries {
+                if rel.contains("..") || rel.starts_with('/') {
+                    continue;
+                }
+                insert_nested(&mut tree, &rel, text.into_bytes());
+            }
+            if !tree.contains_key("SKILL.md") {
+                continue;
+            }
+            let folder = Image::Folder(tree, 0o700);
+            for root in &skill_roots {
+                let dest = root.join(&slug);
+                if !files.contains_key(&dest) && Image::load(&dest)? == Image::Missing {
+                    files.insert(dest.clone(), folder.clone());
+                    base.entry(dest).or_default();
+                }
+            }
+        }
+        let state = State {
+            roots: self.roots.clone(),
+            project: None,
+            base,
+            files,
+            off: Files::new(),
+            mcp_overrides,
+            mcp_off: BTreeMap::new(),
+        };
+        let tx = self.db.unchecked_transaction().map_err(error)?;
+        tx.execute(
+            "INSERT INTO profiles(scope,name,parent,data) VALUES('',?,?,?)",
+            params![name, active, state.stored()?],
+        )
+        .map_err(error)?;
+        let id = tx.last_insert_rowid();
+        tx.execute("UPDATE workspace SET generation=generation+1", [])
+            .map_err(error)?;
+        tx.commit().map_err(error)?;
+        Ok(id)
+    }
+}
+
+fn insert_nested(tree: &mut BTreeMap<String, Image>, rel: &str, bytes: Vec<u8>) {
+    if let Some((head, tail)) = rel.split_once('/') {
+        let entry = tree
+            .entry(head.to_owned())
+            .or_insert_with(|| Image::Folder(BTreeMap::new(), 0o700));
+        if let Image::Folder(sub, _) = entry {
+            insert_nested(sub, tail, bytes);
+        }
+    } else {
+        tree.insert(rel.to_owned(), Image::File(bytes, 0o600));
     }
 }

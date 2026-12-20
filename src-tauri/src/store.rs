@@ -26,6 +26,8 @@ pub struct Snapshot {
     pub recent: Vec<Project>,
     pub history: Vec<Revision>,
     pub shortcut: bool,
+    pub enabled_tools: Vec<String>,
+    pub hidden_tools: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -33,6 +35,8 @@ pub struct Project {
     pub path: String,
     /// The folder was moved or deleted.
     pub gone: bool,
+    /// Discovered automatically from Claude Code or Codex history.
+    pub auto: bool,
 }
 
 #[derive(Serialize)]
@@ -41,6 +45,8 @@ pub struct Personal {
     name: String,
     kind: &'static str,
     readers: Vec<&'static str>,
+    lines: usize,
+    tokens: usize,
 }
 
 #[derive(Serialize)]
@@ -112,6 +118,8 @@ impl Store {
         crate::profiles::migrate(&db)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS projects(path TEXT PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS hidden_projects(path TEXT PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS by_file ON revisions(scope,path,id);",
         )
         .map_err(error)?;
@@ -126,10 +134,33 @@ impl Store {
     }
 
     pub fn remember(&self, path: &Path) -> Result<(), String> {
+        let loc = location(path)?;
+        self.db
+            .execute("DELETE FROM hidden_projects WHERE path=?1", [loc])
+            .map_err(error)?;
+        self.db
+            .execute("INSERT OR REPLACE INTO projects(path) VALUES(?1)", [loc])
+            .map_err(error)?;
+        Ok(())
+    }
+
+    pub fn setting_list(&self, key: &str) -> Result<Vec<String>, String> {
+        let raw: Option<String> = self
+            .db
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0))
+            .optional()
+            .map_err(error)?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn set_setting_list(&self, key: &str, values: &[String]) -> Result<(), String> {
+        let json = serde_json::to_string(values).map_err(error)?;
         self.db
             .execute(
-                "INSERT OR REPLACE INTO projects(path) VALUES(?1)",
-                [location(path)?],
+                "INSERT OR REPLACE INTO settings(key, value) VALUES(?1, ?2)",
+                params![key, json],
             )
             .map_err(error)?;
         Ok(())
@@ -140,16 +171,21 @@ impl Store {
             return Ok(self.roots.scan(None));
         }
         let dir = Path::new(scope);
-        if !self
+        let remembered = self
             .db
             .prepare("SELECT 1 FROM projects WHERE path=?1")
             .map_err(error)?
             .exists([scope])
-            .map_err(error)?
+            .map_err(error)?;
+        let auto_ok = !remembered && self.roots.discover_projects().iter().any(|p| p == dir);
+        if (!remembered && !auto_ok)
             || !dir.is_dir()
             || dir.canonicalize().map_err(error)? != dir
         {
             return Err("Project unavailable. Choose its folder again.".into());
+        }
+        if auto_ok {
+            let _ = self.remember(dir);
         }
         Ok(self.roots.scan(Some(dir)))
     }
@@ -213,29 +249,68 @@ impl Store {
                 .files
                 .into_iter()
                 .filter(|(_, i)| i.text.is_some())
-                .map(|(path, i)| Personal {
-                    path,
-                    name: i.name,
-                    kind: i.kind,
-                    readers: i.readers,
+                .map(|(path, i)| {
+                    let body = i.text.as_deref().unwrap_or_default();
+                    let lines = body.lines().count();
+                    let trimmed = body.trim().len();
+                    let tokens = if trimmed == 0 {
+                        0
+                    } else {
+                        ((trimmed + 2) / 4).max(1)
+                    };
+                    Personal {
+                        path,
+                        name: i.name,
+                        kind: i.kind,
+                        readers: i.readers,
+                        lines,
+                        tokens,
+                    }
                 })
                 .collect()
         };
         let workspace = self.workspace(scope, profile, &mut inventory)?;
         let key = workspace.history_key(scope);
         let scope = key.as_str();
-        let recent = self
+        let mut recent = self
             .db
             .prepare("SELECT path FROM projects ORDER BY rowid DESC")
             .map_err(error)?
             .query_map([], |r| {
                 let path: String = r.get(0)?;
                 let gone = !Path::new(&path).is_dir();
-                Ok(Project { path, gone })
+                Ok(Project {
+                    path,
+                    gone,
+                    auto: false,
+                })
             })
             .map_err(error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(error)?;
+        let hidden_projects: HashSet<String> = self
+            .db
+            .prepare("SELECT path FROM hidden_projects")
+            .map_err(error)?
+            .query_map([], |r| r.get(0))
+            .map_err(error)?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(error)?
+            .into_iter()
+            .collect();
+        let listed: HashSet<String> = recent.iter().map(|p| p.path.clone()).collect();
+        for p in self.roots.discover_projects() {
+            if let Ok(s) = location(&p)
+                && !listed.contains(s)
+                && !hidden_projects.contains(s)
+            {
+                recent.push(Project {
+                    path: s.to_owned(),
+                    gone: false,
+                    auto: true,
+                });
+            }
+        }
         let tx = self.db.unchecked_transaction().map_err(error)?;
         for item in inventory
             .files
@@ -271,6 +346,8 @@ impl Store {
                     id:r.get(0)?, path:r.get(1)?, source:r.get(2)?, time:r.get(3)?, deleted:r.get(4)?,profile:r.get(5)?
                 })
             }).map_err(error)?.collect::<Result<Vec<_>,_>>().map_err(error)?;
+        let enabled_tools = self.setting_list("enabled_tools")?;
+        let hidden_tools = self.setting_list("hidden_tools")?;
         Ok(Snapshot {
             workspace,
             inventory,
@@ -279,6 +356,8 @@ impl Store {
             recent,
             history,
             shortcut: self.shortcut,
+            enabled_tools,
+            hidden_tools,
         })
     }
 
@@ -310,8 +389,8 @@ impl Store {
         inventory: &Inventory,
         edits: &[Edit],
     ) -> Result<(), String> {
-        if edits.is_empty() || edits.len() > 4 {
-            return Err("Select one to four files".into());
+        if edits.is_empty() || edits.len() > 8 {
+            return Err("Select one to eight files".into());
         }
 
         let mut seen = HashSet::new();

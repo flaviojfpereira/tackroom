@@ -23,6 +23,22 @@ fn answer(s: &Store, cmd: &str, args: &Value) -> Result<Value, String> {
             }
             json!(picked)
         }
+        "export_setup" => {
+            let out = s.roots.home.join("setup.tackroom.json");
+            let data = crate::export::export_json(
+                s,
+                number("profile"),
+                args["includeSecrets"].as_bool().unwrap_or(false),
+            )?;
+            fs::write(&out, data).map_err(error)?;
+            json!(out)
+        }
+        "import_setup" => {
+            let src = s.roots.home.join("setup.tackroom.json");
+            let raw = fs::read_to_string(&src).map_err(error)?;
+            let id = crate::export::import_json(s, &raw, "")?;
+            json!(id)
+        }
         _ => Value::Null,
     })
 }

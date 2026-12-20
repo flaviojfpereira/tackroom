@@ -49,17 +49,20 @@ test('a rule typed once lands in the files after ⌘↩ twice, and Undo takes it
 
 test('on a Mac without any tool files, the first rule creates them', async (t) => {
   const { page, read, at } = await session(t, {})
-  assert.equal(await page.getByText('No instructions yet. Write the first one.').count(), 4)
-  for (const folder of ['.claude', '.codex', '.gemini', '.copilot']) assert.ok(!fs.existsSync(at(folder)))
+  assert.equal(await page.getByText('No instructions yet. Write the first one.').count(), 5)
+  for (const folder of ['.claude', '.codex', '.cursor', '.gemini', '.copilot'])
+    assert.ok(!fs.existsSync(at(folder)))
   const box = page.getByLabel('New rule')
   await box.fill('Always say please.')
-  for (const name of ['Claude Code', 'Codex', 'Antigravity', 'Copilot']) await tool(page, name).click()
+  for (const name of ['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'Copilot'])
+    await tool(page, name).click()
   await box.press('Meta+Enter')
   await page.getByRole('button', { name: /Apply changes/ }).click()
   await page.getByRole('status').getByText('Saved').waitFor()
   for (const file of [
     '.claude/CLAUDE.md',
     '.codex/AGENTS.md',
+    '.cursor/rules/general.md',
     '.gemini/GEMINI.md',
     '.copilot/copilot-instructions.md',
   ])
@@ -85,6 +88,24 @@ test('a rule goes under the chosen heading, and Escape in the review saves nothi
   await page.getByRole('button', { name: /Apply changes/ }).press('Enter')
   await page.getByRole('status').waitFor()
   assert.match(read('.claude/CLAUDE.md'), /- Read first\.\n- Ask when unsure\.\n\n## Done/)
+})
+
+test('choosing tools keeps the other targets in place in the smallest Quick rule window', async (t) => {
+  const rig = await start({
+    ...home,
+    '.cursor/rules/general.md': '# Cursor\n',
+    '.gemini/GEMINI.md': '# Gemini\n',
+    '.copilot/copilot-instructions.md': '# Copilot\n',
+  })
+  t.after(rig.stop)
+  const page = await rig.open('capture', { width: 570, height: 430 })
+  const tools = page.locator('.composer .chip')
+  const positions = () => tools.evaluateAll((buttons) => buttons.map((b) => [b.offsetLeft, b.offsetTop]))
+  const before = await positions()
+  for (const name of ['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'Copilot']) {
+    await tool(page, name).click()
+    assert.deepEqual(await positions(), before)
+  }
 })
 
 test('filtering the list never changes who gets the rule', async (t) => {
@@ -291,4 +312,211 @@ test('a profile is renamed, archived and deleted from its own menu', async (t) =
   await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click()
   await page.getByText('Archived').waitFor({ state: 'detached' })
   await page.getByRole('button', { name: /Daily\s*In use/ }).waitFor()
+})
+
+test('a starter opens as a draft with a focused skill and keeps Daily live', async (t) => {
+  const { page, read, at } = await session(t)
+  await page.getByRole('button', { name: 'New profile…' }).click()
+  await page.getByLabel('Starting point').selectOption('Debugging')
+  assert.equal(await page.getByLabel('Name').inputValue(), 'Debugging')
+  await page.getByLabel('Name').press('Enter')
+  await page.getByText('Debugging is not in use. Your tools follow Daily.').waitFor()
+  await page
+    .getByRole('navigation')
+    .getByRole('button', { name: /Skills/ })
+    .click()
+  await page.locator('.entry', { hasText: 'tackroom-trace-failure' }).first().click()
+  assert.match(await page.getByLabel('File text').inputValue(), /reproducer/)
+  assert.equal(read('.claude/CLAUDE.md'), home['.claude/CLAUDE.md'])
+  assert.ok(!fs.existsSync(at('.agents/skills/tackroom-trace-failure')))
+})
+
+test('placement supports separate sections and manual edits before review', async (t) => {
+  const { page, read } = await session(t)
+  await page.getByLabel('New rule').fill('- Check tests.')
+  await tool(page, 'Claude Code').click()
+  await tool(page, 'Codex').click()
+  await page.getByRole('button', { name: 'Place…' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Placement', { exact: true }).selectOption({ label: 'Under Work · line 5' })
+  await dialog.getByRole('button', { name: /AGENTS.md/ }).click()
+  await dialog.getByLabel('Placement', { exact: true }).selectOption('start')
+  const box = dialog.getByLabel('Proposed instructions')
+  assert.match(await box.inputValue(), /^- Check tests./)
+  await box.fill('# Codex\n\n- Check results.\n- Be brief.\n')
+  await dialog.getByRole('button', { name: 'Review changes' }).click()
+  await dialog.getByRole('button', { name: 'Back' }).click()
+  await dialog.getByRole('button', { name: /AGENTS.md/ }).click()
+  assert.match(await box.inputValue(), /Check results/)
+  await dialog.getByRole('button', { name: 'Review changes' }).click()
+  assert.equal(read('.codex/AGENTS.md'), home['.codex/AGENTS.md'])
+  await dialog.getByRole('button', { name: /Apply changes/ }).click()
+  await page.getByRole('status').waitFor()
+  assert.match(read('.claude/CLAUDE.md'), /Read first\.\n- Check tests\.\n\n## Done/)
+  assert.match(read('.codex/AGENTS.md'), /Check results/)
+})
+
+test('copy instruction text and adapt a Claude style without replacing the target', async (t) => {
+  const { page, read } = await session(t, {
+    ...home,
+    '.claude/output-styles/short.md':
+      '---\nname: Concise\nkeep-coding-instructions: true\n---\nPrefer short sentences.\n',
+  })
+  for (const [section, file, action] of [
+    [/Instructions/, 'AGENTS.md', 'Copy to…'],
+    [/Output styles/, 'Concise', 'Adapt to…'],
+  ]) {
+    await page.getByRole('navigation').getByRole('button', { name: section }).click()
+    await page.locator('.entry', { hasText: file }).first().click()
+    await page.getByRole('button', { name: action }).click()
+    await page.locator('.sheet').getByRole('button', { name: 'Copilot' }).click()
+    await page.getByRole('button', { name: 'Review changes' }).click()
+    await page.getByRole('button', { name: /Apply changes/ }).click()
+    await page.getByRole('dialog').waitFor({ state: 'detached' })
+  }
+  assert.equal(
+    read('.copilot/copilot-instructions.md'),
+    home['.codex/AGENTS.md'] + '\nPrefer short sentences.\n',
+  )
+  assert.equal(read('.codex/AGENTS.md'), home['.codex/AGENTS.md'])
+})
+
+test('changing the active profile in another window blocks a stale placement', async (t) => {
+  const { page, open, read } = await session(t)
+  await page.getByLabel('New rule').fill('For Daily only.')
+  await tool(page, 'Codex').click()
+  await page.getByRole('button', { name: 'Place…' }).click()
+  const other = await open()
+  await other.getByRole('button', { name: 'New profile…' }).click()
+  await other.getByLabel('Name').fill('Second')
+  await other.getByLabel('Name').press('Enter')
+  await other.getByRole('button', { name: 'Use this profile…' }).click()
+  await other.getByRole('button', { name: /Use it/ }).click()
+  await other.getByText('Your tools now use Second').waitFor()
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await page.getByText(/active profile changed/).waitFor({ timeout: 5000 })
+  assert.ok(await page.getByRole('button', { name: 'Review changes' }).isDisabled())
+  assert.equal(read('.codex/AGENTS.md'), home['.codex/AGENTS.md'])
+})
+
+test('a combined template lets you inspect and include just one artifact', async (t) => {
+  const { page, read, at } = await session(t)
+  await page.getByRole('button', { name: 'New profile…' }).click()
+  const dialog = page.getByRole('dialog')
+  const template = dialog.getByLabel('Starting point')
+  await template.selectOption('UB Mode')
+  await dialog.getByLabel('Name').fill('My workflow')
+  await dialog.getByLabel('Include Personal instructions').uncheck()
+  await template.selectOption('Idea to feature')
+  assert.equal(await dialog.getByLabel('Name').inputValue(), 'My workflow')
+  const items = dialog.getByRole('checkbox')
+  assert.equal(await items.count(), 7)
+  assert.ok(await items.first().isChecked())
+  await dialog.locator('summary', { hasText: 'tackroom-grill-the-idea' }).click()
+  await dialog.getByText(/Ask only that question/).waitFor()
+  for (const item of await items.all()) await item.uncheck()
+  const create = dialog.getByRole('button', { name: 'Create', exact: true })
+  assert.ok(await create.isDisabled())
+  await dialog.getByLabel('Include tackroom-draft-brief').check()
+  await create.click()
+  await page.getByText('My workflow is not in use. Your tools follow Daily.').waitFor()
+  const nav = page.getByRole('navigation')
+  await nav.getByRole('button', { name: /Skills/ }).click()
+  const added = page.locator('.entry', { hasText: 'tackroom-' })
+  await added.first().waitFor()
+  assert.equal(await added.count(), 2)
+  assert.ok((await added.allInnerTexts()).every((s) => s.includes('tackroom-draft-brief')))
+  await nav.getByRole('button', { name: /Output styles/ }).click()
+  assert.equal(await added.count(), 0)
+  assert.equal(read('.claude/CLAUDE.md'), home['.claude/CLAUDE.md'])
+  assert.ok(!fs.existsSync(at('.agents/skills/tackroom-draft-brief')))
+})
+
+test('overview skill coverage copies a missing skill and counts copies across tools as shared', async (t) => {
+  const { page, read } = await session(t)
+  const coverage = page.getByRole('region', { name: 'Skill coverage' })
+  await coverage.getByText('0 in all · 1 with gaps').waitFor()
+  await coverage.getByRole('button', { name: 'Copy tidy to Codex' }).click()
+  await page.getByRole('button', { name: /Apply changes/ }).click()
+  await page.getByRole('status').waitFor()
+  assert.equal(read('.agents/skills/tidy/SKILL.md'), home['.claude/skills/tidy/SKILL.md'])
+  await coverage.getByText('All 1 shared').waitFor()
+})
+
+test('overview auto-detects installed tools, adds another tool, links instructions, and opens a template', async (t) => {
+  const { page, read, at } = await session(t)
+  // Only Claude Code and Codex exist in home fixture, so Antigravity starts hidden
+  assert.equal(await page.getByRole('region', { name: 'Antigravity' }).count(), 0)
+  await page.getByRole('button', { name: 'Add tool' }).click()
+  await page.locator('.sheet').getByRole('button', { name: 'Antigravity' }).click()
+  const anti = page.getByRole('region', { name: 'Antigravity' })
+  await anti.waitFor()
+
+  // Share instructions by link instead of duplicating
+  await anti.getByRole('button', { name: 'Share from another tool…' }).click()
+  await anti.locator('.sheet').getByRole('button', { name: /Codex/ }).click()
+  await page.getByRole('button', { name: /Apply changes/ }).click()
+  await page.getByRole('status').waitFor()
+  assert.ok(fs.lstatSync(at('.gemini/GEMINI.md')).isSymbolicLink())
+  assert.equal(read('.gemini/GEMINI.md'), home['.codex/AGENTS.md'])
+
+  // Featured workflow template still opens cleanly
+  const templates = page.getByRole('region', { name: 'Workflow templates' })
+  await templates.getByRole('button', { name: /Ponytail/ }).click()
+  assert.equal(await page.getByLabel('Starting point').inputValue(), 'Ponytail')
+  await page.keyboard.press('Escape')
+})
+
+test('MCP servers can be added, copied JSON to TOML, and toggled off and back on', async (t) => {
+  const { page, read } = await session(t)
+  await page
+    .getByRole('navigation')
+    .getByRole('button', { name: /MCP servers/ })
+    .click()
+  await page.getByRole('button', { name: 'Add server' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Server name').fill('context7')
+  await dialog.getByLabel('Command').fill('npx')
+  await dialog.getByLabel('Arguments').fill('-y @upstash/context7-mcp')
+  await dialog.getByLabel('Environment variables').fill('CTX_KEY=abc123')
+  await dialog.getByRole('button', { name: 'Review changes' }).click()
+  await page.getByRole('button', { name: /Apply changes/ }).click()
+  await dialog.waitFor({ state: 'detached' })
+  assert.match(read('.claude.json'), /context7-mcp/)
+  assert.match(read('.claude.json'), /abc123/)
+
+  // Copy from Claude Code JSON -> Codex TOML
+  await page.getByRole('button', { name: 'Copy context7 to Codex' }).click()
+  await page.getByRole('button', { name: /Apply changes/ }).click()
+  await page.getByRole('dialog').waitFor({ state: 'detached' })
+  assert.match(read('.codex/config.toml'), /\[mcp_servers\.context7\]/)
+  assert.match(read('.codex/config.toml'), /abc123/)
+
+  // Turn off in Claude Code and turn back on
+  await page.getByRole('button', { name: 'Turn off context7 in Claude Code' }).click()
+  await page.getByRole('button', { name: /Apply changes/ }).click()
+  await page.getByRole('dialog').waitFor({ state: 'detached' })
+  assert.ok(!read('.claude.json').includes('context7-mcp'))
+  await page.getByRole('switch', { name: 'Turn on context7 in Claude Code' }).click()
+  await page.getByRole('button', { name: /Apply changes/ }).click()
+  await page.getByRole('dialog').waitFor({ state: 'detached' })
+  assert.match(read('.claude.json'), /abc123/)
+})
+
+test('portable setup exports redacted JSON and imports cleanly as a draft', async (t) => {
+  const { page, read } = await session(t, {
+    ...home,
+    '.claude.json': '{"mcpServers":{"docs":{"command":"docs-mcp","env":{"TOKEN":"super-secret"}}}}\n',
+  })
+  await page.getByRole('button', { name: 'Setup backup and transfer' }).click()
+  await page.locator('.sheet').getByRole('button', { name: 'Export setup…' }).click()
+  await page.getByRole('dialog').getByRole('button', { name: 'Export…' }).click()
+  await page.getByRole('status').getByText('Exported setup.tackroom.json').waitFor()
+  const exported = read('setup.tackroom.json')
+  assert.ok(!exported.includes('super-secret'))
+  assert.ok(exported.includes('TOKEN'))
+
+  await page.getByRole('button', { name: 'Setup backup and transfer' }).click()
+  await page.locator('.sheet').getByRole('button', { name: 'Import setup…' }).click()
+  await page.getByText('is not in use. Your tools follow Daily.').waitFor()
 })

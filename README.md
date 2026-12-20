@@ -1,31 +1,32 @@
 # Tackroom
 
-A tack room is where the harnesses hang. This one is a Mac app for the files that guide your coding agents: the instructions, skills and output styles of **Claude Code, Codex, Antigravity and GitHub Copilot**.
+System Settings for your AI coding tools. A local macOS menu bar app for managing instructions, skills, MCP servers and output styles across **Claude Code, Codex, Cursor, Antigravity and GitHub Copilot**.
 
-Write a rule once, choose which tools get it, see the exact lines that will change, and save. One click takes it back.
+## What it does
 
-## What sets it apart
+- **Menu bar first.** Switch profiles, check config warnings, or press `⇧⌘Space` from any app to capture a rule without leaving your editor.
+- **Auto-detects your tools.** Shows only the harnesses installed on your Mac (with `+ Add tool` to reveal others) and discovers recent Git repositories automatically, showing the combined Personal + Project context per tool.
+- **Unifies MCP servers.** Discovers, adds, toggles and syncs MCP servers between native JSON (`~/.claude.json`, `~/.cursor/mcp.json`, `~/.gemini`, `~/.copilot`) and Codex TOML (`~/.codex/config.toml`) while keeping unrelated keys, comments and secret values safe.
+- **Shares instead of duplicating.** Link instructions via `@import` or symlinks so edits stay in sync, compare drifted files side by side, and sync missing skills from the coverage matrix.
+- **Safe profiles & 15 workflow templates.** Experiment in a separate draft—including turning skills or MCP servers off per profile—review every diff before writing, and undo any save in one click.
+- **Zero lock-in & portable.** Edits your native files directly (including Git dotfiles repos) with no account or server. Export a redacted `.tackroom.json` bundle to move setups to another Mac, always importing as a draft first.
 
-- **It knows who reads what.** Tools share files, follow links and import other files. Tackroom traces all of it, so you see which tools an edit will reach, and which imports lead nowhere.
-- **It checks a skill before copying it.** Where tools differ, it adapts the copy. Where the copy would behave differently, it stops and says why.
-- **It never overwrites blindly.** You review every change first. If the file was edited elsewhere in the meantime, the save is refused. Earlier versions stay within reach.
-- **It lets you experiment.** Make a profile, change its rules and turn off skills you don't want there. Use it, then switch back.
-- **It leaves your files yours.** Tackroom edits the real files where they already live, with no account and no server. Remove the app and your setup still works. Only skills you turned off live inside Tackroom, so turn those back on first.
+## Workflow templates
 
-Press ⇧⌘Space to add a rule from any app while Tackroom is running.
+Open **Templates** on the Overview (or **Personal → New profile → Starting point**) to preview 15 workflow presets—including **Everyday coding**, **Idea to feature**, **Production fix**, **Ponytail**, **Matt Pocock**, **UB Mode**, **Grug** and focused task workflows. Every instruction, skill and Claude output style can be inspected and toggled individually without touching your active profile.
 
 ## Install
 
-For macOS 13.3 or newer, on Apple and Intel Macs.
+For macOS 13.3 or newer (Apple Silicon and Intel).
 
-1. Download the disk image from [Releases](https://github.com/flaviojfpereira/tackroom/releases/latest), open it and drag Tackroom to Applications.
-2. Open Tackroom. Apple has not checked this app, so macOS blocks it the first time. Go to System Settings, Privacy & Security, and click **Open Anyway**.
+1. Download the disk image from [Releases](https://github.com/flaviojfpereira/tackroom/releases/latest) and drag **Tackroom** to Applications.
+2. On first launch, open **System Settings → Privacy & Security** and click **Open Anyway**.
 
-It finds your files by itself, also in a dotfiles repository or in a folder you set with `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `COPILOT_HOME`.
+Tackroom resolves custom paths from `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and symlinked dotfiles repositories automatically.
 
-## Build it yourself
+## Build & test
 
-You need the Xcode command line tools, Node 22.12+ and Rust 1.91+.
+Requires Xcode Command Line Tools, Node 22.12+ and Rust 1.91+.
 
 ```sh
 npm ci
@@ -33,6 +34,4 @@ npm run tauri -- build --bundles app
 open src-tauri/target/release/bundle/macos/Tackroom.app
 ```
 
-`npm test` runs every check against a throwaway home folder. Run `npx playwright-core install webkit` once before it.
-
-The thinking behind it is in [PRODUCT.md](PRODUCT.md).
+Run `npm test` (after `npx playwright-core install webkit` once) to run all Rust unit tests and WebKit window tests against disposable home directories.

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, useMemo, type ReactNode } from 'react'
 import { diffLines } from 'diff'
-import { X, ArrowUp, Check, Columns2, Rows2 } from 'lucide-react'
+import { X, ArrowUp, Check, Columns2, Plus, Rows2 } from 'lucide-react'
 import {
   agents,
   basename,
+  Menu,
   Readers,
   Worker,
   type Agent,
@@ -177,10 +178,14 @@ export function Difference({ change: c, display }: { change: Change; display: (p
   )
 }
 
-/** Headings of a Markdown file, without the # lines inside code blocks. */
-function headings(lines: string[]) {
+export const frontMatter = /^---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)(?:\r?\n|$)/
+
+/** Headings of a Markdown file, without comments in metadata or examples in code blocks. */
+export function headings(lines: string[]) {
+  const header = lines[0] === '---' ? lines.findIndex((l, i) => i > 0 && (l === '---' || l === '...')) : -1
   let fence = ''
   return lines.flatMap((line, at) => {
+    if (at <= header) return []
     const mark = /^\s*(```|~~~)/.exec(line)?.[1]
     if (mark) fence = fence === mark ? '' : fence || mark
     const level = /^(#{1,6}) +\S/.exec(line)?.[1].length
@@ -191,7 +196,19 @@ function headings(lines: string[]) {
 export function insert(before: string, rule: string, heading: string) {
   const lines = before.split(/\r?\n/)
   const all = headings(lines)
-  const from = all.findIndex((h) => h.title === heading)
+  if (heading === 'start') {
+    const front = frontMatter.exec(before)?.[0] ?? ''
+    const nl = before.includes('\r\n') ? '\r\n' : '\n'
+    return (
+      front +
+      (front && !front.endsWith('\n') ? nl : '') +
+      rule.trim().replace(/\r?\n/g, nl) +
+      nl +
+      (before.length > front.length ? nl : '') +
+      before.slice(front.length)
+    )
+  }
+  const from = all.findIndex((h) => h.title === heading || String(h.at) === heading)
   let end =
     from < 0
       ? lines.length
@@ -200,12 +217,145 @@ export function insert(before: string, rule: string, heading: string) {
   while (end > 0 && !lines[end - 1].trim()) end--
   const bullet = /^\s*[-*] /
   const gap = !end || (bullet.test(lines[end - 1]) && bullet.test(rule)) ? [] : ['']
-  const out = [...lines.slice(0, end), ...gap, ...rule.trim().split('\n'), '', ...rest]
+  const out = [...lines.slice(0, end), ...gap, ...rule.trim().split(/\r?\n/), '', ...rest]
   return out.join(before.includes('\r\n') ? '\r\n' : '\n')
 }
 
-export function Composer({
+export type Placement = {
+  profile: number
+  draft: boolean
+  rule: string
+  transfer?: string
+  edits: (Edit & { position: string; manual?: boolean })[]
+}
+
+function choices(before: string) {
+  const sections = headings(before.split(/\r?\n/))
+  return [
+    { value: '', label: 'At the end' },
+    { value: 'start', label: 'At the beginning' },
+    ...sections.map((h) => ({
+      value: String(h.at),
+      label: 'Under ' + h.title.replace(/^#+ /, '') + ' · line ' + (h.at + 1),
+    })),
+  ]
+}
+
+export function PlacementEditor({
+  draft,
+  update,
+  review,
+  close,
+  display,
   data,
+  busy,
+  error,
+}: {
+  draft: Placement
+  update: (next: Placement) => void
+  review: () => void
+  close: () => void
+  display: (path: string) => string
+  data: Snapshot
+  busy: boolean
+  error: ReactNode
+}) {
+  const [index, setIndex] = useState(0)
+  const { edits, rule } = draft
+  const stale = draft.profile !== data.workspace.selected || draft.draft !== data.workspace.draft
+  const edit = edits[index]
+  const before = edit.before ?? ''
+  const options = useMemo(() => choices(before), [before])
+  const area = useRef<HTMLTextAreaElement>(null)
+  function change(part: Partial<Placement['edits'][number]>) {
+    update({ ...draft, edits: edits.map((e, i) => (i === index ? { ...e, ...part } : e)) })
+  }
+  function position(value: string) {
+    const after = insert(before, rule, value)
+    change({ position: value, after, manual: false })
+  }
+  useEffect(() => {
+    const box = area.current
+    if (!box || edit.manual) return
+    const at = edit.position === '' ? box.value.lastIndexOf(rule) : box.value.indexOf(rule)
+    if (at < 0) return
+    box.focus()
+    box.setSelectionRange(at, at + rule.length)
+    box.scrollTop = Math.max(
+      0,
+      (box.value.slice(0, at).split('\n').length - 4) * parseFloat(getComputedStyle(box).lineHeight),
+    )
+  }, [index, edit.position, edit.manual, rule])
+  return (
+    <Modal title="Place instruction" close={close} busy={busy}>
+      <div className="flow">
+        {draft.transfer && <p className="note">{draft.transfer}</p>}
+        <div className="bar wrap">
+          {edits.map((e, i) => (
+            <button
+              key={e.path}
+              aria-pressed={i === index}
+              onClick={() => setIndex(i)}
+            >
+              <Readers list={data.inventory.files[e.path]?.readers ?? []} />
+              {basename(e.path)}
+            </button>
+          ))}
+        </div>
+        <code>{display(edit.path)}</code>
+        <div className="bar wrap">
+          {edit.manual ? (
+            <button className="secondary" onClick={() => position(edit.position)}>
+              Reset manual edits
+            </button>
+          ) : (
+            <select aria-label="Placement" value={edit.position} onChange={(e) => position(e.target.value)}>
+              {options.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+        <textarea
+          ref={area}
+          aria-label="Proposed instructions"
+          spellCheck={false}
+          className="source"
+          value={edit.after ?? ''}
+          onChange={(e) =>
+            change({
+              after: before.includes('\r\n') ? e.target.value.replace(/\n/g, '\r\n') : e.target.value,
+              manual: true,
+            })
+          }
+        />
+      </div>
+      {stale && <p className="note warn">The active profile changed. Reopen placement before saving.</p>}
+      {error}
+      <footer>
+        <button onClick={close} disabled={busy}>
+          Cancel
+        </button>
+        <i />
+        <button
+          className="primary"
+          disabled={busy || stale || edits.some((e) => !e.after?.trim())}
+          onClick={review}
+        >
+          Review changes
+        </button>
+      </footer>
+    </Modal>
+  )
+}
+
+export function Composer({
+  place,
+  data,
+  visible,
+  showTool,
   review,
   scope,
   compact,
@@ -213,6 +363,9 @@ export function Composer({
   named,
 }: {
   data: Snapshot
+  visible: Agent[]
+  showTool: (agent: Agent) => void
+  place: (draft: Placement) => void
   review: (req: Request) => void
   scope: string
   compact: boolean
@@ -237,24 +390,29 @@ export function Composer({
     document.addEventListener('pointerdown', away)
     return () => document.removeEventListener('pointerdown', away)
   }, [active, compact])
-  const usable = agents.filter((a) => files[destinations[a]] && !files[destinations[a]].locked)
+  const usable = visible.filter((a) => files[destinations[a]] && !files[destinations[a]].locked)
+  const hiddenTools = agents.filter((a) => !visible.includes(a))
   const picked = chosen.filter((a) => usable.includes(a))
   const targets = [...new Set(picked.map((a) => destinations[a]))]
   // A file that imports another target would hand Claude Code the same rule twice.
-  const paths = targets.filter((p) => !targets.some((t) => t !== p && files[t].imported_by.includes(p)))
+  const paths = targets.filter(
+    (p) =>
+      files[p].readers.some((a) => a !== 'Claude Code') ||
+      !targets.some((t) => t !== p && files[t].imported_by.includes(p)),
+  )
   const others = agents.filter((a) => !picked.includes(a) && paths.some((p) => files[p].readers.includes(a)))
   const sections = paths.length === 1 ? headings((files[paths[0]].text ?? '').split(/\r?\n/)) : []
   const ready = !disabled && !!text.trim() && paths.length > 0
-  function send() {
+  function send(adjust = false) {
     if (!ready) return
-    review({
-      kind: 'edit',
-      edits: paths.map((path) => ({
-        path,
-        before: files[path].text,
-        after: insert(files[path].text ?? '', text.trim(), sections.length ? heading : ''),
-      })),
+    const rule = text.trim()
+    const edits = paths.map((path) => {
+      const before = files[path].text
+      const position = sections.find((h) => h.title === heading)?.at.toString() ?? ''
+      return { path, before, position, after: insert(before ?? '', rule, position) }
     })
+    if (adjust) place({ profile: selected, draft: data.workspace.draft, rule, edits })
+    else review({ kind: 'edit', edits })
   }
   return (
     <div
@@ -289,7 +447,7 @@ export function Composer({
       {open && (
         <>
           <div className="bar wrap chips">
-            {agents.map((a) => (
+            {visible.map((a) => (
               <button
                 key={a}
                 className={'chip c' + agents.indexOf(a)}
@@ -307,6 +465,22 @@ export function Composer({
                 {picked.includes(a) && <Check />}
               </button>
             ))}
+            {hiddenTools.length > 0 && (
+              <Menu className="quiet add-tool-chip" title="Show another tool" label={<Plus />}>
+                {hiddenTools.map((a) => (
+                  <button
+                    key={a}
+                    onClick={() => {
+                      showTool(a)
+                      if (!chosen.includes(a)) setChosen([...chosen, a])
+                    }}
+                  >
+                    <Worker agent={a} size={16} />
+                    {a}
+                  </button>
+                ))}
+              </Menu>
+            )}
             <button className="quiet" onClick={() => setChosen(picked.length ? [] : usable)}>
               {picked.length ? 'None' : 'All'}
             </button>
@@ -336,7 +510,15 @@ export function Composer({
               </select>
             )}
             <i />
-            <button disabled={!ready} className="primary" onClick={send}>
+            <button
+              disabled={!ready}
+              className="secondary"
+              title="Choose where in each file to place the rule"
+              onClick={() => send(true)}
+            >
+              Place…
+            </button>
+            <button disabled={!ready} className="primary" onClick={() => send()}>
               Review <kbd>⌘↩</kbd>
               <ArrowUp />
             </button>

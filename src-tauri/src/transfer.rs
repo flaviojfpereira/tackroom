@@ -19,6 +19,7 @@ fn target(store: &Store, scope: &str, agent: &str) -> Result<PathBuf, String> {
     let folder = match agent {
         "Claude Code" if !project => store.roots.claude.join("skills"),
         "Claude Code" => dir.join(".claude/skills"),
+        "Cursor" => dir.join(".cursor/skills"),
         "Antigravity" if !project => dir.join(".gemini/config/skills"),
         "Codex" | "Antigravity" => dir.join(".agents/skills"),
         "Copilot" if !project => store.roots.copilot.join("skills"),

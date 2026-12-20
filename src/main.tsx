@@ -19,14 +19,25 @@ import {
   Lock,
   PanelLeft,
   PanelRight,
+  Plug,
   Plus,
   RefreshCw,
   Search,
   SquarePen,
   X,
 } from 'lucide-react'
-import { Composer, Comparison, Difference, Modal } from './Editor'
+import {
+  Composer,
+  Comparison,
+  Difference,
+  Modal,
+  PlacementEditor,
+  frontMatter,
+  insert,
+  type Placement,
+} from './Editor'
 import { Home, Saves } from './Home'
+import { McpPage } from './Mcp'
 import {
   agents,
   basename,
@@ -37,6 +48,7 @@ import {
   Readers,
   short,
   skillName,
+  visibleAgents,
   when,
   Worker,
   type Agent,
@@ -48,12 +60,27 @@ import {
   type Revision,
   type Snapshot,
 } from './library'
+import catalog from './starters.json'
 import './styles.css'
 
 const win = getCurrentWindow(),
   compact = win.label === 'capture'
-const nav = { overview: LayoutGrid, ...icons, history: History }
-const labels = { overview: 'Overview', ...kinds, history: 'History', compare: 'Differences' }
+const starters = catalog.profiles
+const nav = {
+  overview: LayoutGrid,
+  instruction: icons.instruction,
+  skill: icons.skill,
+  mcp: Plug,
+  style: icons.style,
+  history: History,
+}
+const labels = {
+  overview: 'Overview',
+  ...kinds,
+  mcp: 'MCP servers',
+  history: 'History',
+  compare: 'Differences',
+}
 type Page = keyof typeof labels
 type View = { scope: string; profile: number; page: Page; agent: Agent | null; file: string; query: string }
 const first: View = { scope: '', profile: 0, page: 'overview', agent: null, file: '', query: '' }
@@ -104,6 +131,8 @@ function App() {
     [revs, setRevs] = useState<Revision[]>([])
   const [tab, setTab] = useState('Text'),
     [focus, setFocus] = useState('')
+  const [placement, setPlacement] = useState<Placement>()
+  const fileArea = useRef<HTMLTextAreaElement>(null)
   const [form, setForm] = useState<Request>(),
     [review, setReview] = useState<{ req: Request; result: Preview; key: string; generation: number }>()
   const [busy, setBusy] = useState(false),
@@ -115,7 +144,9 @@ function App() {
     scroll = useRef<HTMLElement>(null)
   const [name, setName] = useState(''),
     [style, setStyle] = useState(''),
-    [keep, setKeep] = useState(true)
+    [keep, setKeep] = useState(true),
+    [includeSecrets, setIncludeSecrets] = useState(false),
+    [compareFiles, setCompareFiles] = useState<[string, string] | null>(null)
   const [savedScroll] = useState(new Map<string, number>())
   const refresh = useCallback(async () => {
     const n = ++seq.current
@@ -136,12 +167,30 @@ function App() {
       if (!document.hidden) rescan()
     }, 12000)
     const stop = listen('saved', rescan)
+    const traySwitch = listen<number>('tray-switch', (ev) => {
+      if (compact) return
+      void invoke<Snapshot>('snapshot', { scope: '', profile: 0 }).then((fresh) => {
+        setData(fresh)
+        setView({ ...first })
+        void invoke<Preview>('preview', {
+          req: { kind: 'switch', scope: '', profile: ev.payload, generation: fresh.workspace.generation },
+        }).then((result) =>
+          setReview({
+            req: { kind: 'switch', scope: '', profile: ev.payload },
+            result,
+            key: '',
+            generation: fresh.workspace.generation,
+          }),
+        )
+      })
+    })
     window.addEventListener('focus', rescan)
     return () => {
       ++seq.current
       clearInterval(t)
       window.removeEventListener('focus', rescan)
       void stop.then((f) => f())
+      void traySwitch.then((f) => f())
     }
   }, [refresh, visible])
   useEffect(() => {
@@ -192,7 +241,7 @@ function App() {
     if (scroll.current) scroll.current.scrollTop = savedScroll.get(scrollKey) ?? 0
   }, [scrollKey, !!data])
   useEffect(() => {
-    const area = document.querySelector<HTMLTextAreaElement>('.source')
+    const area = fileArea.current
     const q = query.trim().toLowerCase()
     const at = area && q ? area.value.toLowerCase().indexOf(q) : -1
     if (!area || at < 0) return
@@ -281,6 +330,7 @@ function App() {
     const place = req.scope ?? scope
     const target = w!.personal.concat(w!.profiles).find((p) => p.id === (req.profile ?? w!.selected))
     setReview(undefined)
+    setPlacement(undefined)
     setForm(undefined)
     setSelected([])
     setRevs([])
@@ -296,15 +346,25 @@ function App() {
     setToast({
       text: skills
         ? (req.kind === 'skill off' ? 'Turned off ' : 'Turned on ') + some(skills)
-        : req.kind === 'duplicate'
-          ? 'Created ' + req.name
-          : req.kind === 'switch'
-            ? 'Your tools now use ' + target?.name
-            : req.kind === 'undo'
-              ? 'Undone'
-              : result.draft
-                ? 'Saved in ' + person?.name
-                : 'Saved',
+        : req.kind === 'link instruction'
+          ? 'Shared with ' + req.agent
+          : req.kind === 'mcp off'
+            ? 'Turned off ' + req.name
+            : req.kind === 'mcp on'
+              ? 'Turned on ' + req.name
+              : req.kind === 'mcp remove'
+                ? 'Removed ' + req.name
+                : req.kind.startsWith('mcp ')
+                  ? 'Saved ' + req.name
+                  : req.kind === 'duplicate'
+                    ? 'Created ' + req.name
+                    : req.kind === 'switch'
+                      ? 'Your tools now use ' + target?.name
+                      : req.kind === 'undo'
+                        ? 'Undone'
+                        : result.draft
+                          ? 'Saved in ' + person?.name
+                          : 'Saved',
       readers:
         result.draft || req.kind === 'duplicate'
           ? []
@@ -339,7 +399,7 @@ function App() {
   }
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
-      if (review || form) return
+      if (review || form || placement) return
       if (e.key === 'Escape') {
         if (compact) close()
         else if (right && innerWidth < 1060) setRight(false)
@@ -379,6 +439,7 @@ function App() {
       </div>
     )
   const { files, routes, alerts, styles } = data.inventory
+  const activeTools = visibleAgents(data)
   const entries = Object.entries(files)
   const prefix = person?.name ?? 'Project files'
   const unsaved = (p: string) => {
@@ -484,14 +545,17 @@ function App() {
       scope={scope}
       compact={compact}
       data={data}
+      visible={activeTools}
+      showTool={(a) => void manage({ kind: 'show tool', agent: a })}
       named={many}
       disabled={busy || !!w.recovery}
+      place={setPlacement}
       review={(req) => preview(req, 'compose')}
     />
   )
   const copyMenu = (paths: string[], label: string, className: string) => (
     <Menu className={className} label={label}>
-      {agents.map((a) => {
+      {activeTools.map((a) => {
         const has = paths.every((p) => files[p]?.readers.includes(a))
         return (
           <button key={a} disabled={has && !many} onClick={() => copy(paths, a)}>
@@ -589,7 +653,41 @@ function App() {
         <button title="Copy text" aria-label="Copy text" onClick={() => clip(text, 'Text copied')}>
           <Copy />
         </button>
-        {current.kind === 'skill' && copyMenu([file], 'Copy to…', 'secondary')}
+        {current.kind === 'skill' ? (
+          copyMenu([file], 'Copy to…', 'secondary')
+        ) : (
+          <Menu className="secondary" label={current.kind === 'style' ? 'Adapt to…' : 'Copy to…'}>
+            {agents.map((a) => {
+              const path = data.inventory.destinations[a]
+              const target = files[path]
+              const reason =
+                current.readers.includes(a) || path === file
+                  ? 'Already reads it'
+                  : !target || target.locked
+                    ? 'Read-only'
+                    : unsaved(path)
+                      ? 'Unsaved edits'
+                      : ''
+              return (
+                <button
+                  key={a}
+                  disabled={!!reason || !text.trim()}
+                  onClick={() => {
+                    const area = fileArea.current
+                    const selection =
+                      area && tab === 'Text' ? area.value.slice(area.selectionStart, area.selectionEnd) : ''
+                    openCopyInstruction(file, a, selection)
+                  }}
+                >
+                  <Worker agent={a} />
+                  {a}
+                  <i />
+                  {reason && <small>{reason}</small>}
+                </button>
+              )
+            })}
+          </Menu>
+        )}
         {!current.locked && (
           <button className="primary" disabled={!dirty || busy} onClick={saveFile}>
             Review <kbd>⌘↩</kbd>
@@ -638,6 +736,7 @@ function App() {
       <textarea
         hidden={tab !== 'Text'}
         spellCheck={false}
+        ref={fileArea}
         aria-label="File text"
         className="source"
         value={text}
@@ -747,7 +846,7 @@ function App() {
         )}
       </div>
       <div className="filters chips" hidden={page === 'style' && !q}>
-        {agents.map((a) => (
+        {activeTools.map((a) => (
           <button
             key={a}
             className={'chip c' + agents.indexOf(a)}
@@ -759,11 +858,8 @@ function App() {
           >
             <Worker agent={a} size={17} />
             {a}
-            {a === agent ? (
-              <Check />
-            ) : (
-              <small>{onPage.filter(([, v]) => v.readers.includes(a)).length}</small>
-            )}
+            <small>{onPage.filter(([, v]) => v.readers.includes(a)).length}</small>
+            {a === agent && <Check />}
           </button>
         ))}
       </div>
@@ -991,14 +1087,42 @@ function App() {
       )}
     </aside>
   )
-  const newProfile = (from = w.active) => {
+  const openCopyInstruction = (sourcePath: string, targetAgent: Agent, selection = '') => {
+    const source = files[sourcePath]
+    const destPath = data.inventory.destinations[targetAgent]
+    const target = files[destPath]
+    if (!source || !target) return
+    if (target.locked) return setError(target.locked)
+    if (unsaved(destPath)) return setError('Save or discard your edits in ' + basename(destPath) + ' first.')
+    const sourceText = sourcePath === file ? text : (source.text ?? '')
+    const body = (selection.trim() || sourceText).replace(frontMatter, '').trim()
+    if (!body) return setError('Select some instruction text first.')
+    const rule = body.replace(/\r\n/g, '\n')
+    const before = target.text
+    const transfer =
+      source.kind === 'style'
+        ? 'This copies the style as always-on instructions. Claude’s style selector and metadata stay behind.'
+        : 'Copying ' +
+          (selection.trim() ? 'selected text' : 'the instruction body') +
+          ' as general instructions. Check paths, imports and tool-specific commands. Scopes and metadata do not carry over.'
+    setPlacement({
+      profile: w.selected,
+      draft: w.draft,
+      rule,
+      transfer,
+      edits: [{ path: destPath, before, position: '', after: insert(before ?? '', rule, '') }],
+    })
+  }
+  const newProfile = (from = w.active, starterName?: string) => {
     setError('')
     setForm({
       kind: 'duplicate',
       scope: '',
       profile: from,
       paths: [],
-      name: unused('Experimental', w.personal),
+      starter: starterName,
+      omit: [],
+      name: unused(starterName || 'Experimental', w.personal),
     })
   }
   const newSnapshot = () => {
@@ -1136,6 +1260,12 @@ function App() {
       <nav>
         {(Object.keys(nav) as (keyof typeof nav)[]).map((k) => {
           const Icon = nav[k]
+          const count =
+            k === 'mcp'
+              ? new Set(data.inventory.mcps.map((m) => m.name)).size
+              : k in kinds
+                ? entries.filter(([, v]) => v.kind === k).length
+                : null
           return (
             <button
               key={k}
@@ -1145,7 +1275,7 @@ function App() {
               <Icon />
               {labels[k]}
               <i />
-              {k in kinds && <small>{entries.filter(([, v]) => v.kind === k).length}</small>}
+              {count !== null && <small>{count}</small>}
             </button>
           )
         })}
@@ -1167,7 +1297,7 @@ function App() {
           Projects <i />
           <small>Only in that folder</small>
         </div>
-        {projects.map(({ path, gone }) => (
+        {projects.map(({ path, gone, auto }) => (
           <div key={path}>
             <div className="bar navrow">
               <button
@@ -1179,7 +1309,7 @@ function App() {
               >
                 <FolderOpen />
                 <span className="cut">{basename(path)}</span>
-                <small className="cut">{gone ? 'Folder is gone' : above(path)}</small>
+                <small className="cut">{gone ? 'Folder is gone' : above(path) || (auto ? 'Recent' : '')}</small>
               </button>
               <Menu title={'Options for ' + basename(path)} label={<Ellipsis />}>
                 {!gone && <button onClick={() => reveal(path)}>Show in Finder</button>}
@@ -1207,8 +1337,45 @@ function App() {
       </button>
     </aside>
   )
+  const starter = starters.find((s) => s.name === form?.starter)
+  const additions = starter
+    ? [
+        {
+          id: 'instructions',
+          title: 'Personal instructions',
+          Icon: icons.instruction,
+          text: starter.rule,
+          steps: [],
+        },
+        ...starter.skills.map((id) => {
+          const skill = catalog.skills[id as keyof typeof catalog.skills]
+          return { id, title: 'tackroom-' + id, Icon: icons.skill, text: skill.trigger, steps: skill.steps }
+        }),
+        {
+          id: 'style',
+          title: 'tackroom-' + starter.style.slug,
+          Icon: icons.style,
+          text: starter.style.text,
+          steps: [],
+        },
+      ]
+    : []
+  const included = additions.filter(({ id }) => !form?.omit?.includes(id)).length
+  const emptyStarter = !!starter && !included
   function submit() {
-    if (!form || busy || (form.kind !== 'clear history' && !form.name?.trim())) return
+    if (!form || busy || emptyStarter) return
+    if (form.kind === 'export') {
+      void attempt(async () => {
+        const out = await invoke<string | null>('export_setup', {
+          profile: w!.selected,
+          includeSecrets,
+        })
+        setForm(undefined)
+        if (out) setToast({ text: 'Exported ' + basename(out) })
+      })
+      return
+    }
+    if (form.kind !== 'clear history' && !form.name?.trim()) return
     if (['rename', 'clear history', 'delete profile'].includes(form.kind)) void manage(form)
     else if (form.kind === 'style') {
       const title = form.name!.trim(),
@@ -1254,11 +1421,23 @@ function App() {
               ? 'Use ' + w.personal.find((p) => p.id === review.req.profile)?.name
               : review.req.kind.startsWith('skill ')
                 ? (review.req.kind === 'skill off' ? 'Turn off ' : 'Turn on ') + some(review.req.paths!)
-                : review.req.kind === 'copy'
-                  ? 'Copy to ' + review.req.agent
-                  : review.req.kind === 'undo'
-                    ? 'Undo this change'
-                    : 'Review changes'
+                : review.req.kind === 'link instruction'
+                  ? 'Share with ' + review.req.agent
+                  : review.req.kind === 'mcp copy'
+                    ? 'Copy ' + review.req.name + ' to ' + review.req.agent
+                    : review.req.kind === 'mcp off'
+                      ? 'Turn off ' + review.req.name
+                      : review.req.kind === 'mcp on'
+                        ? 'Turn on ' + review.req.name
+                        : review.req.kind === 'mcp remove'
+                          ? 'Remove ' + review.req.name
+                          : review.req.kind === 'mcp save'
+                            ? 'Save MCP server ' + review.req.name
+                            : review.req.kind === 'copy'
+                              ? 'Copy to ' + review.req.agent
+                              : review.req.kind === 'undo'
+                                ? 'Undo this change'
+                                : 'Review changes'
         }
         close={() => {
           setReview(undefined)
@@ -1394,6 +1573,17 @@ function App() {
               Use the new version for the files that changed in both places
             </label>
           )}
+          {(review.req.kind === 'mcp copy' || review.req.kind === 'link instruction') &&
+            result.blocks.length > 0 && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={!!review.req.replace}
+                  onChange={(e) => again({ replace: e.target.checked })}
+                />
+                Replace what is already there
+              </label>
+            )}
           {!result.changes.length && result.blocked && !result.notes.length && !result.blocks.length && (
             <p>Nothing to change.</p>
           )}
@@ -1439,6 +1629,22 @@ function App() {
           </button>
         </footer>
       </Modal>
+    ) : placement ? (
+      <PlacementEditor
+        draft={placement}
+        update={setPlacement}
+        data={data}
+        display={display}
+        busy={busy}
+        error={err}
+        close={() => {
+          setPlacement(undefined)
+          setError('')
+        }}
+        review={() =>
+          preview({ kind: 'edit', edits: placement.edits }, placement.transfer ? 'transfer' : 'compose')
+        }
+      />
     ) : form ? (
       <Modal
         title={
@@ -1449,6 +1655,7 @@ function App() {
               'delete profile': 'Delete ' + form.name + '?',
               style: 'New output style',
               'clear history': 'Clear history?',
+              export: 'Export portable setup',
             } as Record<string, string>
           )[form.kind]
         }
@@ -1458,7 +1665,23 @@ function App() {
         }}
       >
         <div className="flow">
-          {form.kind === 'clear history' ? (
+          {form.kind === 'export' ? (
+            <>
+              <p>
+                Saves your instructions, skills, output styles and MCP server definitions from{' '}
+                <b>{prefix}</b> into a portable <code>.tackroom.json</code> file. Importing on another Mac
+                always opens as a draft first.
+              </p>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={includeSecrets}
+                  onChange={(e) => setIncludeSecrets(e.target.checked)}
+                />
+                Include MCP environment variable values (leave unchecked to redact secrets)
+              </label>
+            </>
+          ) : form.kind === 'clear history' ? (
             <p>
               Deletes every saved version and every Undo, for Personal and all projects, and frees{' '}
               {size(w.storage)}. Your files stay as they are. You can't take this back.
@@ -1506,6 +1729,90 @@ function App() {
                     w.active_name +
                     ' until you say so. It stays on this Mac, not encrypted.'}
               </p>
+              {!form.scope && form.profile === w.active && (
+                <div className="bar wrap">
+                  <label>
+                    Starting point
+                    <select
+                      value={form.starter ?? ''}
+                      onChange={(e) => {
+                        setError('')
+                        const choice = e.target.value
+                        const automatic = form.name === unused(form.starter || 'Experimental', w.personal)
+                        setForm({
+                          ...form,
+                          starter: choice,
+                          omit: [],
+                          name: automatic ? unused(choice || 'Experimental', w.personal) : form.name,
+                        })
+                      }}
+                    >
+                      <option value="">Copy only</option>
+                      {[...new Set(starters.map((s) => s.group))].map((group) => (
+                        <optgroup key={group} label={group}>
+                          {starters
+                            .filter((s) => s.group === group)
+                            .map((s) => (
+                              <option key={s.name}>{s.name}</option>
+                            ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                  </label>
+                  <i />
+                  {starter ? (
+                    <small className={emptyStarter ? 'warn' : ''}>
+                      {emptyStarter
+                        ? 'Select at least one item'
+                        : included + ' of ' + additions.length + ' included'}
+                    </small>
+                  ) : (
+                    <small>{starters.length} templates available</small>
+                  )}
+                </div>
+              )}
+              {starter && (
+                <section key={starter.name} className="starter">
+                  <h2>{starter.summary}</h2>
+                  {additions.map(({ id, Icon, title, text, steps }) => (
+                    <div className="bar" key={id}>
+                      <input
+                        type="checkbox"
+                        aria-label={'Include ' + title}
+                        checked={!form.omit?.includes(id)}
+                        onChange={() => {
+                          setError('')
+                          setForm({ ...form, omit: toggle(form.omit ?? [], id) })
+                        }}
+                      />
+                      <details className="grow">
+                        <summary>
+                          <Icon /> {title}
+                          <small>
+                            {id === 'style'
+                              ? 'Claude output style'
+                              : steps.length
+                                ? 'Skill'
+                                : 'All four tools'}
+                          </small>
+                        </summary>
+                        <p>{text}</p>
+                        {steps.length > 0 && (
+                          <ol>
+                            {steps.map((step) => (
+                              <li key={step}>{step}</li>
+                            ))}
+                          </ol>
+                        )}
+                      </details>
+                    </div>
+                  ))}
+                  <p>
+                    Skills go to Claude and the shared folder for Codex, Antigravity and Copilot. Choose the
+                    style in Claude with <kbd>/output-style</kbd>.
+                  </p>
+                </section>
+              )}
               {(form.scope ? skills : []).map(([p, v]) => {
                 const shared = v.path !== p || v.aliases.length > 0
                 return (
@@ -1528,7 +1835,11 @@ function App() {
           <i />
           <button
             className="primary"
-            disabled={busy || (form.kind !== 'clear history' && !form.name?.trim())}
+            disabled={
+              busy ||
+              emptyStarter ||
+              (form.kind !== 'clear history' && form.kind !== 'export' && !form.name?.trim())
+            }
             onClick={submit}
           >
             {(
@@ -1536,9 +1847,38 @@ function App() {
                 rename: 'Rename',
                 'clear history': 'Clear history',
                 'delete profile': 'Delete',
+                export: 'Export…',
                 duplicate: form.scope ? 'Save' : 'Create',
               } as Record<string, string>
             )[form.kind] ?? 'Review'}
+          </button>
+        </footer>
+      </Modal>
+    ) : compareFiles ? (
+      <Modal
+        title={`${files[compareFiles[0]]?.name ?? basename(compareFiles[0])} vs ${files[compareFiles[1]]?.name ?? basename(compareFiles[1])}`}
+        close={() => setCompareFiles(null)}
+      >
+        <div className="flow">
+          <div className="bar wrap">
+            <code>{display(compareFiles[0])}</code>
+            <small>→</small>
+            <code>{display(compareFiles[1])}</code>
+          </div>
+          <Comparison
+            edit={{
+              path: compareFiles[1],
+              before: files[compareFiles[0]]?.text ?? '',
+              after: files[compareFiles[1]]?.text ?? '',
+            }}
+          />
+        </div>
+        <footer>
+          <button onClick={() => open(compareFiles[0])}>Open {files[compareFiles[0]]?.name}</button>
+          <button onClick={() => open(compareFiles[1])}>Open {files[compareFiles[1]]?.name}</button>
+          <i />
+          <button className="primary" onClick={() => setCompareFiles(null)}>
+            Done
           </button>
         </footer>
       </Modal>
@@ -1709,9 +2049,18 @@ function App() {
                 history
               ) : page === 'compare' ? (
                 compare
+              ) : page === 'mcp' ? (
+                <McpPage
+                  data={data}
+                  visible={activeTools}
+                  scope={scope}
+                  preview={preview}
+                  busy={busy}
+                />
               ) : home ? (
                 <Home
                   data={data}
+                  visible={activeTools}
                   scope={scope}
                   open={open}
                   personal={(p) => go({ ...first, file: p })}
@@ -1726,13 +2075,43 @@ function App() {
                   }}
                   undo={undo}
                   history={() => go({ page: 'history' })}
+                  stylesPage={() => go({ page: 'style', agent: null, file: '', query: '' })}
+                  skillsPage={() => go({ page: 'skill', agent: null, file: '', query: '' })}
+                  instructionsPage={() => go({ page: 'instruction', agent: null, file: '', query: '' })}
+                  mcpPage={() => go({ page: 'mcp', agent: null, file: '', query: '' })}
+                  copySkill={(p, target) => void copy([p], target)}
+                  copyRule={(sourcePath, target) => openCopyInstruction(sourcePath, target)}
+                  linkRule={(sourcePath, target) =>
+                    void preview({ kind: 'link instruction', paths: [sourcePath], agent: target })
+                  }
+                  comparePair={(leftPath, rightPath) => setCompareFiles([leftPath, rightPath])}
+                  tryStarter={(starterName) => newProfile(w.active, starterName ?? starters[0]?.name)}
+                  openProfile={(id) => reset('', id === w.active ? 0 : id)}
+                  openPersonal={() => reset('')}
+                  snapshot={newSnapshot}
+                  showTool={(a) => void manage({ kind: 'show tool', agent: a })}
+                  hideTool={(a) => void manage({ kind: 'hide tool', agent: a })}
+                  reveal={reveal}
+                  exportSetup={() => {
+                    setIncludeSecrets(false)
+                    setForm({ kind: 'export' })
+                  }}
+                  importSetup={() =>
+                    void attempt(async () => {
+                      const id = await invoke<number | null>('import_setup')
+                      if (id) {
+                        reset('', id)
+                        setToast({ text: 'Imported setup as draft' })
+                      }
+                    })
+                  }
                   busy={busy}
                 />
               ) : (
                 list
               )}
             </article>
-            {!file && page !== 'history' && page !== 'compare' && composer}
+            {!file && page !== 'history' && page !== 'compare' && page !== 'mcp' && composer}
           </div>
           {right && inspector}
         </div>

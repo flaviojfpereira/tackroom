@@ -4,6 +4,8 @@
 mod bridge;
 mod bundle;
 mod discovery;
+mod export;
+mod mcp;
 mod profiles;
 mod store;
 #[cfg(test)]
@@ -23,11 +25,95 @@ use std::{
     time::{Duration, Instant},
 };
 use store::{Snapshot, Store, error, location};
-use tauri::{Emitter, Manager, State};
+use tauri::{
+    Emitter, Manager, State,
+    image::Image as TauriImage,
+    menu::{Menu, MenuItem, PredefinedMenuItem, SubmenuBuilder},
+    tray::TrayIconBuilder,
+};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 type Shared<'a> = State<'a, Mutex<Store>>;
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn build_tray_menu(app: &tauri::AppHandle, store: &Store) -> Result<Menu<tauri::Wry>, String> {
+    let snap = store.view("", 0)?;
+    let issues = snap
+        .inventory
+        .files
+        .values()
+        .filter(|v| v.text.is_some() && v.warning.is_some())
+        .count()
+        + snap.inventory.alerts.len();
+    let status_text = if issues > 0 {
+        format!(
+            "Profile: {} · {} {}",
+            snap.workspace.active_name,
+            issues,
+            if issues == 1 { "issue" } else { "issues" }
+        )
+    } else {
+        format!("Profile: {}", snap.workspace.active_name)
+    };
+    let status = MenuItem::with_id(app, "status", &status_text, false, None::<&str>)
+        .map_err(error)?;
+    let quick = MenuItem::with_id(
+        app,
+        "quick-rule",
+        "Quick rule…",
+        true,
+        Some("CmdOrCtrl+Shift+Space"),
+    )
+    .map_err(error)?;
+
+    let mut sub = SubmenuBuilder::new(app, "Switch profile");
+    for p in snap.workspace.personal.iter().filter(|p| !p.archived) {
+        let label = if p.id == snap.workspace.active {
+            format!("✓ {}", p.name)
+        } else {
+            p.name.clone()
+        };
+        let item = MenuItem::with_id(
+            app,
+            format!("profile:{}", p.id),
+            &label,
+            p.id != snap.workspace.active,
+            None::<&str>,
+        )
+        .map_err(error)?;
+        sub = sub.item(&item);
+    }
+    let switch_menu = sub.build().map_err(error)?;
+
+    let sep1 = PredefinedMenuItem::separator(app).map_err(error)?;
+    let open = MenuItem::with_id(app, "open-main", "Open Tackroom", true, None::<&str>)
+        .map_err(error)?;
+    let sep2 = PredefinedMenuItem::separator(app).map_err(error)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Tackroom", true, Some("CmdOrCtrl+Q"))
+        .map_err(error)?;
+
+    Menu::with_items(
+        app,
+        &[&status, &sep1, &quick, &switch_menu, &open, &sep2, &quit],
+    )
+    .map_err(error)
+}
+
+fn refresh_tray(app: &tauri::AppHandle, store: &Store) {
+    if let Some(tray) = app.tray_by_id("tray")
+        && let Ok(menu) = build_tray_menu(app, store)
+    {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
 
 #[tauri::command]
 fn show_capture(app: tauri::AppHandle) -> Result<(), String> {
@@ -59,6 +145,50 @@ async fn choose_projects(app: tauri::AppHandle, state: Shared<'_>) -> Result<Vec
 }
 
 #[tauri::command]
+async fn export_setup(
+    profile: i64,
+    include_secrets: bool,
+    app: tauri::AppHandle,
+    state: Shared<'_>,
+) -> Result<Option<PathBuf>, String> {
+    let json = {
+        let store = state.lock().map_err(error)?;
+        export::export_json(&store, profile, include_secrets)?
+    };
+    let Some(target) = app
+        .dialog()
+        .file()
+        .set_file_name("setup.tackroom.json")
+        .add_filter("Tackroom Setup", &["json"])
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let path = target.into_path().map_err(error)?;
+    fs::write(&path, json).map_err(error)?;
+    Ok(Some(path))
+}
+
+#[tauri::command]
+async fn import_setup(app: tauri::AppHandle, state: Shared<'_>) -> Result<Option<i64>, String> {
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("Tackroom Setup", &["json"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(error)?;
+    let raw = fs::read_to_string(&path).map_err(error)?;
+    let store = state.lock().map_err(error)?;
+    let id = export::import_json(&store, &raw, "")?;
+    refresh_tray(&app, &store);
+    let _ = app.emit("saved", ());
+    Ok(Some(id))
+}
+
+#[tauri::command]
 async fn snapshot(scope: String, profile: i64, state: Shared<'_>) -> Result<Snapshot, String> {
     state
         .lock()
@@ -85,17 +215,22 @@ async fn preview(req: Request, state: Shared<'_>) -> Result<Preview, String> {
     verify_roots(&store)?;
     store.preview(req)
 }
+
 #[tauri::command]
 async fn manage(req: Request, state: Shared<'_>, app: tauri::AppHandle) -> Result<(), String> {
-    state.lock().map_err(|e| e.to_string())?.manage(&req)?;
+    let store = state.lock().map_err(|e| e.to_string())?;
+    store.manage(&req)?;
+    refresh_tray(&app, &store);
     let _ = app.emit("saved", ());
     Ok(())
 }
+
 #[tauri::command]
 async fn confirm(token: u32, state: Shared<'_>, app: tauri::AppHandle) -> Result<i64, String> {
     let store = state.lock().map_err(|e| e.to_string())?;
     verify_roots(&store)?;
     let id = store.confirm(token)?;
+    refresh_tray(&app, &store);
     let _ = app.emit("saved", ());
     Ok(id)
 }
@@ -237,7 +372,34 @@ fn main() {
                     }
                 })
                 .is_ok();
-            app.manage(Mutex::new(Store::new(roots, db, shortcut)?));
+            let store = Store::new(roots, db, shortcut)?;
+            if let Ok(menu) = build_tray_menu(app.handle(), &store)
+                && let Ok(icon) = TauriImage::from_bytes(include_bytes!("../icons/tray.png"))
+            {
+                let _ = TrayIconBuilder::with_id("tray")
+                    .icon(icon)
+                    .icon_as_template(true)
+                    .tooltip("Tackroom")
+                    .menu(&menu)
+                    .show_menu_on_left_click(true)
+                    .on_menu_event(|app, event| match event.id().as_ref() {
+                        "quick-rule" => {
+                            let _ = show_capture(app.clone());
+                        }
+                        "open-main" => show_main(app),
+                        "quit" => app.exit(0),
+                        id => {
+                            if let Some(raw) = id.strip_prefix("profile:")
+                                && let Ok(pid) = raw.parse::<i64>()
+                            {
+                                show_main(app);
+                                let _ = app.emit("tray-switch", pid);
+                            }
+                        }
+                    })
+                    .build(app);
+            }
+            app.manage(Mutex::new(store));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -250,6 +412,8 @@ fn main() {
             snapshot,
             show_capture,
             choose_projects,
+            export_setup,
+            import_setup,
             revision,
             preview,
             manage,
@@ -260,11 +424,8 @@ fn main() {
         .expect("Could not launch Tackroom")
         .run(|_app, _event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = _event
-                && let Some(w) = _app.get_webview_window("main")
-            {
-                let _ = w.show();
-                let _ = w.set_focus();
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_main(_app);
             }
         });
 }
