@@ -620,7 +620,7 @@ fn add_starter(store: &Store, inv: &Inventory, files: &mut Files, request: &Requ
             Image::File(style.into_bytes(), 0o600),
         )?;
     }
-    // Codex, Antigravity and Copilot share the personal .agents skill root.
+    // Codex, Cursor, Antigravity and Copilot share the personal .agents skill root.
     let roots = [
         store.roots.real(store.roots.claude.join("skills")),
         store.roots.real(store.roots.home.join(".agents/skills")),

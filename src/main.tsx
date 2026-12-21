@@ -1793,7 +1793,7 @@ function App() {
                               ? 'Claude output style'
                               : steps.length
                                 ? 'Skill'
-                                : 'All four tools'}
+                                : 'All tools'}
                           </small>
                         </summary>
                         <p>{text}</p>
@@ -1808,8 +1808,8 @@ function App() {
                     </div>
                   ))}
                   <p>
-                    Skills go to Claude and the shared folder for Codex, Antigravity and Copilot. Choose the
-                    style in Claude with <kbd>/output-style</kbd>.
+                    Skills go to Claude and the shared folder for Codex, Cursor, Antigravity and Copilot. Choose
+                    the style in Claude with <kbd>/output-style</kbd>.
                   </p>
                 </section>
               )}
