@@ -2,13 +2,13 @@
 
 A tack room is where the harnesses hang. This one is a Mac menu bar app for the files that guide your coding agents: the instructions, skills, MCP servers and output styles of **Claude Code, Codex, Cursor, Antigravity and GitHub Copilot**.
 
-Write a rule once, choose which tools get it, see the exact lines that will change, and save. One click takes it back.
+Write a rule once, choose which harnesses get it, see the exact lines that will change, and save. One click takes it back.
 
-![The Overview: one card per tool with its instructions, skills and MCP servers](screenshots/overview.png)
+![The Overview: one card per harness with its instructions, skills and MCP servers, above the skill gaps](screenshots/home.png)
 
-## See what every tool reads
+## See what every harness reads
 
-One card per tool: its instructions, their token cost, its skills and MCP servers. No more digging through hidden folders.
+One card per harness: its instructions, their token cost, its skills and MCP servers. No more digging through hidden folders.
 
 ## Write once, review, save
 
@@ -26,13 +26,13 @@ Press `⇧⌘Space` in any app, type the rule, and get back to work. Tackroom wa
 
 The skill you love in Claude is probably missing in Codex. Spot it, click `+`, done.
 
-![Matrix of skills against the five tools, with gaps marked](screenshots/skills.png)
+![Matrix of skills against the five harnesses, with gaps marked](screenshots/skills.png)
 
 ## MCP servers, one switchboard
 
-Add a server once and copy it across tools. JSON or TOML, your comments and secrets stay where they are.
+Add a server once and copy it across harnesses. JSON or TOML, your comments and secrets stay where they are.
 
-![MCP servers listed with a toggle for each tool](screenshots/mcp.png)
+![MCP servers listed with a toggle for each harness](screenshots/mcp.png)
 
 ## Try a new way of working, safely
 
@@ -63,4 +63,4 @@ npm run tauri -- build --bundles app
 open src-tauri/target/release/bundle/macos/Tackroom.app
 ```
 
-Run `npm test` (after `npx playwright-core install webkit` once) to run all Rust unit tests and WebKit window tests against disposable home directories. `npm run build && node tests/screenshots.mjs` retakes the pictures above from a made-up setup.
+Run `npm test` (after `npx playwright-core install webkit` once) to run all Rust unit tests and WebKit window tests against disposable home directories. `npm run build && node tests/screenshots.mjs` retakes the pictures from a made-up setup, except the top one, a real window.

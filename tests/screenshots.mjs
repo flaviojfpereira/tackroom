@@ -53,7 +53,6 @@ try {
     await target.screenshot({ path: out + name + '.png', animations: 'disabled' })
   }
 
-  await shot('overview')
   await shot('skills', page.getByRole('region', { name: 'Skill coverage' }))
 
   await page.getByLabel('New rule').fill('- Ask before deleting files.')
