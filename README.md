@@ -49,7 +49,7 @@ Tackroom edits your own files, with no account and no server. Every save can be 
 For macOS 13.3 or newer (Apple Silicon and Intel).
 
 1. Download the disk image from [Releases](https://github.com/flaviojfpereira/tackroom/releases/latest) and drag **Tackroom** to Applications.
-2. On first launch, open **System Settings → Privacy & Security** and click **Open Anyway**.
+2. On first launch, open **System Settings → Privacy & Security** and click **Open Anyway** (if macOS says the app is damaged because it is unsigned, run `xattr -cr /Applications/Tackroom.app` once).
 
 Tackroom resolves custom paths from `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME` and symlinked dotfiles repositories automatically.
 
